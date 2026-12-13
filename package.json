@@ -19,6 +19,8 @@
     "test:usage:backend": "node scripts/test-cf-usage-backend.mjs",
     "test:cf:permissions": "node scripts/test-cf-permissions.mjs",
     "test:delegate:cf": "node scripts/test-delegate-cloudflare-backend.mjs",
+    "test:cf:ext": "node scripts/test-cf-ext-backend.mjs",
+    "test:gifts": "node scripts/test-domain-gifts-backend.mjs",
     "test:renewal:rules": "node scripts/test-renewal-rules.mjs",
     "test:cf:diagnostics": "node scripts/test-cf-diagnostics-ui.mjs",
     "test:preview": "node scripts/test-preview-boundaries.mjs",

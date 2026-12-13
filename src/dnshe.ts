@@ -151,7 +151,7 @@ export interface DdnsUpdateResponse extends BaseResponse {
   ip?: string;          // 生效的 IP
 }
 
-/** 助力（礼物）记录 */
+/** 域名转赠（Domain Gifts）记录 */
 export interface GiftInfo {
   id: number;
   code?: string;
@@ -161,6 +161,50 @@ export interface GiftInfo {
   to_userid?: number;
   expires_at?: string;
   created_at?: string;
+}
+
+export interface GiftListResponse extends BaseResponse {
+  count?: number;
+  gifts?: GiftInfo[];
+}
+
+export interface GiftInitiateResponse extends BaseResponse {
+  data?: {
+    gift_id?: number;
+    subdomain_id?: number;
+    full_domain?: string;
+    code?: string;
+    expires_at?: string;
+  };
+  gift_id?: number;
+  subdomain_id?: number;
+  full_domain?: string;
+  code?: string;
+  expires_at?: string;
+}
+
+export interface GiftAcceptResponse extends BaseResponse {
+  data?: {
+    gift_id?: number;
+    subdomain_id?: number;
+    full_domain?: string;
+    from_userid?: number;
+  };
+  gift_id?: number;
+  subdomain_id?: number;
+  full_domain?: string;
+  from_userid?: number;
+}
+
+export interface GiftCancelResponse extends BaseResponse {
+  data?: {
+    gift_id?: number;
+    subdomain_id?: number;
+    full_domain?: string;
+  };
+  gift_id?: number;
+  subdomain_id?: number;
+  full_domain?: string;
 }
 
 /** 通用操作响应（用于更新、删除等不返回额外数据的操作） */
@@ -363,8 +407,8 @@ export class DNSHEClient {
    * V2 端点适配：先按官方 V2（新 action + 新参数名）发，确认"端点不存在"才回退旧版。
    *
    * 背景：官方 `docs/api-reference.json` 已把 `subdomains/register` → `subdomains/create`
-   * （参数 `rootdomain` → `domain`）、`permanent_upgrade/*` → `gifts/*`。
-   * 旧端点目前仍可用（线上注册/助力都在跑），但文档只写新名 ⇒ 将来可能下线。
+   * （参数 `rootdomain` → `domain`）。旧端点目前仍可用，但文档只写新名 ⇒ 将来可能下线。
+   * 注：`permanent_upgrade/*`（永久升级好友助力）与 `gifts/*`（域名转赠过户）是两套独立业务，不可混用。
    *
    * 🔴 只在 404 / not_found 时回退：quota_exceeded、rate_limit、参数校验这类错误说明
    *    V2 端点**存在**，回退只会把同样的错误再演一遍，还可能重复计一次写操作。
@@ -432,12 +476,14 @@ export class DNSHEClient {
    * 查询永久升级中心（好友助力）状态
    * 返回的 state 含 helper_assist_remaining / helper_assist_limit / helper_assist_count /
    * assist_logs / requests 等字段。
+   * ⚠️ 必须直连 `permanent_upgrade`，不能走 `gifts/*`（后者是域名转赠/过户接口）。
    */
   async getPermanentUpgradeState(page = 1, perPage = 50): Promise<PermanentUpgradeResponse> {
-    return this.requestV2<PermanentUpgradeResponse>(
-      { endpoint: "gifts", action: "list", params: { page, per_page: perPage } },
-      { endpoint: "permanent_upgrade", action: "list", params: { page, per_page: perPage } },
-      "GET"
+    return this.request<PermanentUpgradeResponse>(
+      "permanent_upgrade",
+      "list",
+      "GET",
+      { page, per_page: perPage }
     );
   }
 
@@ -445,22 +491,23 @@ export class DNSHEClient {
    * 为某个子域名生成助力码（生成后别人可用该码给你助力）
    */
   async createUpgradeCode(subdomainId: number): Promise<PermanentUpgradeResponse> {
-    return this.requestV2<PermanentUpgradeResponse>(
-      { endpoint: "gifts", action: "initiate", params: { subdomain_id: subdomainId } },
-      { endpoint: "permanent_upgrade", action: "create", params: { subdomain_id: subdomainId } }
+    return this.request<PermanentUpgradeResponse>(
+      "permanent_upgrade",
+      "create",
+      "POST",
+      { subdomain_id: subdomainId }
     );
   }
 
   /**
-   * 撤销助力码（官方 V2 `gifts/cancel`）
-   *
-   * 语义（官方文档原文）：`gift_id` 必须指向**由当前账号发起、仍处于 pending** 的助力；
-   * 撤销后该 pending 转移即失效。已被接受的助力不能撤销 —— 域名已过户，无可撤销。
+   * 撤销待处理的助力申请（permanent_upgrade/cancel）
    */
-  async cancelGift(giftId: number): Promise<PermanentUpgradeResponse> {
-    return this.requestV2<PermanentUpgradeResponse>(
-      { endpoint: "gifts", action: "cancel", params: { gift_id: giftId } },
-      { endpoint: "permanent_upgrade", action: "cancel", params: { gift_id: giftId } }
+  async cancelUpgradeRequest(giftId: number): Promise<PermanentUpgradeResponse> {
+    return this.request<PermanentUpgradeResponse>(
+      "permanent_upgrade",
+      "cancel",
+      "POST",
+      { gift_id: giftId }
     );
   }
 
@@ -470,10 +517,34 @@ export class DNSHEClient {
    * NOTE: DNSHE 明确不支持批量助力，必须逐个账号调用；调用方需自行串行 + 加间隔。
    */
   async assistByCode(assistCode: string): Promise<PermanentUpgradeResponse> {
-    return this.requestV2<PermanentUpgradeResponse>(
-      { endpoint: "gifts", action: "accept", params: { code: assistCode } },
-      { endpoint: "permanent_upgrade", action: "assist", params: { assist_code: assistCode } }
+    return this.request<PermanentUpgradeResponse>(
+      "permanent_upgrade",
+      "assist",
+      "POST",
+      { assist_code: assistCode }
     );
+  }
+
+  // ── 域名转赠 / 过户（Domain Gifts：`endpoint=gifts`）─────────────────────
+
+  /** 列出当前账号的域名转赠记录 */
+  async listGifts(): Promise<GiftListResponse> {
+    return this.request<GiftListResponse>("gifts", "list", "GET", {}, undefined, 8000);
+  }
+
+  /** 为自有子域名发起转赠，生成转赠接收码 */
+  async initiateGift(subdomainId: number): Promise<GiftInitiateResponse> {
+    return this.request<GiftInitiateResponse>("gifts", "initiate", "POST", { subdomain_id: subdomainId });
+  }
+
+  /** 使用接收码认领转赠域名 */
+  async acceptGift(code: string): Promise<GiftAcceptResponse> {
+    return this.request<GiftAcceptResponse>("gifts", "accept", "POST", { code });
+  }
+
+  /** 撤销本人发起且仍处于 pending 状态的域名转赠 */
+  async cancelGift(giftId: number): Promise<GiftCancelResponse> {
+    return this.request<GiftCancelResponse>("gifts", "cancel", "POST", { gift_id: giftId });
   }
 
   /**

@@ -189,23 +189,155 @@ export function mapZoneToUpstream(zone: CfZoneInfo): UpstreamSubdomain {
   };
 }
 
+let blockedCfEmails: string[] = [];
+
+/** 由入口按环境变量 BLOCKED_CF_EMAILS（逗号/空格/分号分隔）配置受保护的 Cloudflare 邮箱黑名单。 */
+export function setBlockedCfEmails(raw: string | undefined | null): void {
+  blockedCfEmails = String(raw || "")
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export type CfAuthMode = "token" | "global_key";
+
+export interface CfCredentialSpec {
+  auth_mode: CfAuthMode;
+  email?: string;
+  api_key: string;
+}
+
+export function assertNotProtectedCfEmail(email: string | undefined | null): void {
+  const clean = String(email || "").trim().toLowerCase();
+  if (clean && blockedCfEmails.some((blocked) => clean === blocked || clean.includes(blocked))) {
+    throw new Error("该 Cloudflare 邮箱已被实例策略列为受保护账号，禁止绑定");
+  }
+}
+
+export function parseCloudflareCredential(raw: string | CfCredentialSpec): CfCredentialSpec {
+  if (typeof raw === "object" && raw !== null) {
+    const mode: CfAuthMode = raw.auth_mode === "global_key" ? "global_key" : "token";
+    const email = String(raw.email || "").trim();
+    assertNotProtectedCfEmail(email);
+    return {
+      auth_mode: mode,
+      email: mode === "global_key" ? email : undefined,
+      api_key: String(raw.api_key || "").trim().replace(/^["']|["']$/g, ""),
+    };
+  }
+  const text = String(raw || "").trim();
+  if (text.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      if (parsed && parsed.auth_mode === "global_key" && typeof parsed.api_key === "string") {
+        const email = String(parsed.email || "").trim();
+        assertNotProtectedCfEmail(email);
+        return {
+          auth_mode: "global_key",
+          email,
+          api_key: String(parsed.api_key || "").trim().replace(/^["']|["']$/g, ""),
+        };
+      }
+    } catch {
+      // 非合法 JSON 时按普通 Bearer Token 字符串处理
+    }
+  }
+  return {
+    auth_mode: "token",
+    api_key: text.replace(/^["']|["']$/g, ""),
+  };
+}
+
+export function serializeCloudflareCredential(spec: CfCredentialSpec): string {
+  const cleanKey = String(spec.api_key || "").trim().replace(/^["']|["']$/g, "");
+  if (spec.auth_mode === "global_key") {
+    const email = String(spec.email || "").trim();
+    if (!email) {
+      throw new Error("使用 Global API Key 时必须填写账号邮箱（X-Auth-Email）");
+    }
+    assertNotProtectedCfEmail(email);
+    if (!cleanKey) {
+      throw new Error("Global API Key 不能为空");
+    }
+    return JSON.stringify({ auth_mode: "global_key", email, api_key: cleanKey });
+  }
+  if (!cleanKey) {
+    throw new Error("API Token 不能为空");
+  }
+  return cleanKey;
+}
+
+/** 提取 multipart/form-data 响应中的第一个 JS 模块源码；纯 JS 响应原样返回 */
+function extractWorkerScriptText(contentType: string, rawText: string): string {
+  const ct = String(contentType || "").toLowerCase();
+  const boundaryMatch = ct.match(/boundary=([^\s;]+)/i);
+  if (!ct.includes("multipart/form-data") || !boundaryMatch) {
+    return rawText;
+  }
+  const boundary = boundaryMatch[1].replace(/^["']|["']$/g, "");
+  const parts = rawText.split(`--${boundary}`);
+  for (const part of parts) {
+    if (!part || part.trim() === "--") continue;
+    const sepIdx = part.indexOf("\r\n\r\n");
+    const lfIdx = part.indexOf("\n\n");
+    const splitAt = sepIdx >= 0 ? sepIdx : lfIdx;
+    const sepLen = sepIdx >= 0 ? 4 : 2;
+    if (splitAt < 0) continue;
+    const headerBlock = part.slice(0, splitAt).toLowerCase();
+    const body = part.slice(splitAt + sepLen).replace(/\r?\n$/, "");
+    if (
+      headerBlock.includes("javascript") ||
+      headerBlock.includes(".js") ||
+      headerBlock.includes(".mjs")
+    ) {
+      return body;
+    }
+  }
+  return rawText;
+}
+
 /**
- * Cloudflare API 请求封装类
+ * Cloudflare API 请求封装类（兼容 API Token 与 Global API Key 双鉴权）
  */
 export class CloudflareClient {
   private apiToken: string;
+  private spec: CfCredentialSpec;
   private baseUrl = "https://api.cloudflare.com/client/v4";
 
-  constructor(apiToken: string, private readonly readTimeoutMs = 10_000, private readonly readBudget?: CfReadBudget) {
-    this.apiToken = String(apiToken || "").trim();
+  constructor(credential: string | CfCredentialSpec, private readonly readTimeoutMs = 10_000, private readonly readBudget?: CfReadBudget) {
+    this.spec = parseCloudflareCredential(credential);
+    this.apiToken = this.spec.api_key;
+  }
+
+  get authMode(): CfAuthMode {
+    return this.spec.auth_mode;
+  }
+
+  get authEmail(): string {
+    return this.spec.email || "";
   }
 
   withReadBudget(budget: CfReadBudget): CloudflareClient {
-    return new CloudflareClient(this.apiToken, this.readTimeoutMs, budget);
+    return new CloudflareClient(this.spec, this.readTimeoutMs, budget);
+  }
+
+  private getAuthHeaders(): Record<string, string> {
+    if (this.spec.auth_mode === "global_key") {
+      return {
+        "X-Auth-Email": this.spec.email || "",
+        "X-Auth-Key": this.spec.api_key,
+      };
+    }
+    return {
+      Authorization: `Bearer ${this.apiToken}`,
+    };
   }
 
   private safeDetail(detail: string): string {
-    return (this.apiToken ? detail.split(this.apiToken).join("[REDACTED]") : detail).slice(0, 1000);
+    let out = detail;
+    if (this.apiToken) out = out.split(this.apiToken).join("[REDACTED]");
+    if (this.spec.email) out = out.split(this.spec.email).join("[EMAIL]");
+    return out.slice(0, 1000);
   }
 
   /** 读取超时包含响应体；不为写请求添加可能造成提交状态不明的自动重试。 */
@@ -261,7 +393,7 @@ export class CloudflareClient {
     const init: RequestInit = {
       method,
       headers: {
-        Authorization: `Bearer ${this.apiToken}`,
+        ...this.getAuthHeaders(),
         "Content-Type": "application/json",
       },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -309,11 +441,21 @@ export class CloudflareClient {
   }
 
   /**
-   * 校验 API Token 有效性（返回 Token 自身 id 与 active 状态）
+   * 校验凭据有效性（兼容 Bearer API Token 与 Global API Key）
    */
-  async verifyToken(): Promise<CfTokenVerifyInfo> {
+  async verifyToken(): Promise<CfTokenVerifyInfo & { auth_mode?: CfAuthMode; email?: string }> {
+    if (this.spec.auth_mode === "global_key") {
+      const user = await this.request<{ id: string; email?: string }>("GET", "/user");
+      assertNotProtectedCfEmail(user?.email);
+      return {
+        token_id: String(user?.id || "global_key"),
+        status: "active",
+        auth_mode: "global_key",
+        email: user?.email || this.spec.email,
+      };
+    }
     const result = await this.request<{ id: string; status: string }>("GET", "/user/tokens/verify");
-    return { token_id: result.id, status: result.status };
+    return { token_id: result.id, status: result.status, auth_mode: "token" };
   }
 
   /**
@@ -352,7 +494,7 @@ export class CloudflareClient {
    * 🔴 前置条件由调用方保证：只有「可注册根域名」才建得成。Cloudflare 用 Public
    *    Suffix List 判根域/子域 —— x.<root> 只有在 <root> 本身是 public suffix 时
    *    才算根域（免费版可建 full zone + 委派 NS）；否则 CF 视为子域，Free/Pro 直接
-   *    拒绝，真委派要 Enterprise。DNSHE 的 9 个根里只有 4 个在 PSL 里。
+   *    拒绝，真委派要 Enterprise。目前 DNSHE 已有 7 个根列入 PSL。
    *
    * NOTE: 三个刻意的取舍
    *   · `type: "full"` —— 本 zone 的权威解析交给 Cloudflare，这正是「委派」的含义；
@@ -446,9 +588,9 @@ export class CloudflareClient {
     }
   }
 
-  /** 列出 Workers 脚本（第24轮K） */
-  async listWorkerScripts(accountId: string | number): Promise<Array<{ id: string }>> {
-    const res = await this.request<Array<{ id: string }>>("GET", `/accounts/${accountId}/workers/scripts`);
+  /** 列出 Workers 脚本（第24轮K；同时保留 handlers 供 Cron 统计） */
+  async listWorkerScripts(accountId: string | number): Promise<Array<{ id: string; handlers?: string[] }>> {
+    const res = await this.request<Array<{ id: string; handlers?: string[] }>>("GET", `/accounts/${accountId}/workers/scripts`);
     return Array.isArray(res) ? res : [];
   }
 
@@ -478,7 +620,7 @@ export class CloudflareClient {
     const { response, data: payload } = await this.readJson<{ data?: T; errors?: Array<{ message?: string; code?: number }> }>(`${this.baseUrl}/graphql`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${this.apiToken}`,
+        ...this.getAuthHeaders(),
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ query }),
@@ -685,5 +827,515 @@ export class CloudflareClient {
       `/zones/${encodeURIComponent(String(zoneId))}/dns_records/${encodeURIComponent(String(recordId))}`
     );
     return { success: true };
+  }
+
+  // ──────────────────── Cloudflare Workers 脚本 / 路由 / Upsert A ────────────────────
+
+  /** 解析可见的 Cloudflare Account ID（缺省时取首个可见账号） */
+  async resolveAccountId(explicitId?: string): Promise<string> {
+    const cid = String(explicitId || "").trim();
+    if (/^[a-f\d]{32}$/i.test(cid)) return cid;
+    const accounts = await this.listAccounts();
+    if (accounts.length > 0 && accounts[0].id) return String(accounts[0].id);
+    const zones = await this.listZones();
+    const fromZone = zones.find((z) => z.account?.id)?.account?.id;
+    if (fromZone) return String(fromZone);
+    throw new Error("未查询到可见的 Cloudflare Account ID，请在请求中显式指定或重新绑定账号");
+  }
+
+  /** 查询账号的 workers.dev 子域（未配置时优雅返回空字符串） */
+  async getWorkersSubdomain(cfAccountId: string): Promise<string> {
+    try {
+      const res = await this.request<{ subdomain?: string }>(
+        "GET",
+        `/accounts/${encodeURIComponent(cfAccountId)}/workers/subdomain`
+      );
+      return String(res?.subdomain || "");
+    } catch {
+      return "";
+    }
+  }
+
+  /** 列出 Workers 脚本详情 */
+  async listWorkersDetail(cfAccountId: string): Promise<Array<{
+    id: string;
+    created_on: string;
+    modified_on: string;
+    etag: string;
+    usage_model: string;
+    handlers: string[];
+    compatibility_date: string;
+  }>> {
+    const res = await this.request<Array<Record<string, unknown>>>(
+      "GET",
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts`
+    );
+    return (Array.isArray(res) ? res : []).map((s) => ({
+      id: String(s.id || ""),
+      created_on: String(s.created_on || ""),
+      modified_on: String(s.modified_on || ""),
+      etag: String(s.etag || ""),
+      usage_model: String(s.usage_model || ""),
+      handlers: Array.isArray(s.handlers) ? s.handlers.map((h) => String(h)) : [],
+      compatibility_date: String(s.compatibility_date || ""),
+    }));
+  }
+
+  /** 列出账号下全部 Workers Custom Domains（自定义域绑定，无需旧式 Zone Routes 权限） */
+  async listWorkerDomains(cfAccountId: string): Promise<Array<{
+    id: string;
+    zone_id: string;
+    zone_name: string;
+    hostname: string;
+    service: string;
+    environment: string;
+  }>> {
+    const res = await this.request<Array<Record<string, unknown>>>(
+      "GET",
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/domains`
+    );
+    return (Array.isArray(res) ? res : []).map((d) => ({
+      id: String(d.id || ""),
+      zone_id: String(d.zone_id || ""),
+      zone_name: String(d.zone_name || ""),
+      hostname: String(d.hostname || ""),
+      service: String(d.service || ""),
+      environment: String(d.environment || "production"),
+    }));
+  }
+
+  /** 绑定/更新 Worker 自定义域名（PUT /accounts/{id}/workers/domains） */
+  async upsertWorkerDomain(
+    cfAccountId: string,
+    zoneId: string,
+    hostname: string,
+    service: string,
+    environment = "production"
+  ): Promise<{ id: string; zone_id: string; zone_name: string; hostname: string; service: string; environment: string }> {
+    const cleanHost = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
+    const cleanService = String(service || "").trim();
+    const cleanZone = String(zoneId || "").trim();
+    if (!cleanZone || !cleanHost || !cleanService) {
+      throw new Error("绑定 Worker 自定义域名必须提供 zone_id、hostname 与 service");
+    }
+    const res = await this.request<Record<string, unknown>>(
+      "PUT",
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/domains`,
+      undefined,
+      {
+        zone_id: cleanZone,
+        hostname: cleanHost,
+        service: cleanService,
+        environment: environment || "production",
+      }
+    );
+    return {
+      id: String(res?.id || ""),
+      zone_id: String(res?.zone_id || cleanZone),
+      zone_name: String(res?.zone_name || ""),
+      hostname: String(res?.hostname || cleanHost),
+      service: String(res?.service || cleanService),
+      environment: String(res?.environment || environment || "production"),
+    };
+  }
+
+  /** 解绑 Worker 自定义域名 */
+  async deleteWorkerDomain(cfAccountId: string, domainId: string): Promise<void> {
+    const id = String(domainId || "").trim();
+    if (!id) throw new Error("缺少自定义域绑定 ID");
+    await this.request(
+      "DELETE",
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/domains/${encodeURIComponent(id)}`
+    );
+  }
+
+  /** 读取 Zone 的 Edge SSL 证书包（供到期监控精确读取 CF 托管域名 SSL 到期日，绕开 Workers Socket 限制） */
+  async listSslCertificatePacks(zoneId: string): Promise<Array<{
+    id: string;
+    type: string;
+    status: string;
+    certificate_authority: string;
+    hosts: string[];
+    expires_on: string | null;
+  }>> {
+    const res = await this.request<Array<Record<string, unknown>>>(
+      "GET",
+      `/zones/${encodeURIComponent(zoneId)}/ssl/certificate_packs`,
+      { status: "all", per_page: 50 }
+    );
+    return (Array.isArray(res) ? res : []).map((pack) => {
+      const certs = Array.isArray(pack.certificates) ? (pack.certificates as Array<Record<string, unknown>>) : [];
+      const expDates = certs
+        .map((c) => String(c.expires_on || "").trim())
+        .filter(Boolean)
+        .sort();
+      const hostSet = new Set<string>();
+      if (Array.isArray(pack.hosts)) {
+        for (const h of pack.hosts) hostSet.add(String(h).toLowerCase());
+      }
+      for (const c of certs) {
+        if (Array.isArray(c.hosts)) {
+          for (const h of c.hosts) hostSet.add(String(h).toLowerCase());
+        }
+      }
+      return {
+        id: String(pack.id || ""),
+        type: String(pack.type || ""),
+        status: String(pack.status || ""),
+        certificate_authority: String(pack.certificate_authority || ""),
+        hosts: [...hostSet],
+        expires_on: expDates[0] || null,
+      };
+    });
+  }
+
+  /** 拉取单个 Worker 脚本源码 */
+  async getWorkerScript(cfAccountId: string, scriptName: string): Promise<string> {
+    const name = String(scriptName || "").trim();
+    if (!name) throw new Error("Worker 脚本名称不能为空");
+    const response = await fetch(
+      `${this.baseUrl}/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(name)}`,
+      { method: "GET", headers: this.getAuthHeaders() }
+    );
+    const rawText = await response.text();
+    if (!response.ok) {
+      let detail = rawText.slice(0, 200);
+      try {
+        const parsed = JSON.parse(rawText) as { errors?: Array<{ message?: string }> };
+        if (parsed.errors?.length) detail = parsed.errors.map((e) => e.message).filter(Boolean).join("; ");
+      } catch {
+        // non-JSON
+      }
+      throw new Error(`读取 Worker 脚本失败 (HTTP ${response.status})：${this.safeDetail(detail)}`);
+    }
+    return extractWorkerScriptText(response.headers.get("content-type") || "", rawText);
+  }
+
+  /** 部署 / 更新单个 Worker 脚本（自动识别 ES Module 与 Service Worker，支持兼容性日期与纯文本环境变量） */
+  async deployWorkerScript(
+    cfAccountId: string,
+    scriptName: string,
+    code: string,
+    moduleFormat: "auto" | "esm" | "sw" = "auto",
+    options?: { compatibilityDate?: string; vars?: Record<string, string> }
+  ): Promise<{ id: string; format: "esm" | "sw" }> {
+    const name = String(scriptName || "").trim();
+    if (!/^[a-zA-Z0-9_-]{1,63}$/.test(name)) {
+      throw new Error("Worker 名称仅允许字母、数字、连字符和下划线（1~63 字符）");
+    }
+    const source = String(code ?? "");
+    if (!source.trim()) {
+      throw new Error("Worker 脚本源码不能为空");
+    }
+
+    const isEsm =
+      moduleFormat === "esm" ||
+      (moduleFormat === "auto" && /\bexport\s+default\b/.test(source));
+
+    const compatDate = /^\d{4}-\d{2}-\d{2}$/.test(String(options?.compatibilityDate || "").trim())
+      ? String(options?.compatibilityDate).trim()
+      : "2025-01-01";
+    const bindings = Object.entries(options?.vars || {})
+      .filter(([k]) => Boolean(k.trim()))
+      .map(([k, v]) => ({ type: "plain_text", name: k.trim(), text: String(v ?? "") }));
+
+    const url = `${this.baseUrl}/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(name)}`;
+    let response: Response;
+    if (isEsm || bindings.length > 0) {
+      const form = new FormData();
+      const metadata: Record<string, unknown> = isEsm
+        ? { main_module: "worker.js", compatibility_date: compatDate }
+        : { body_part: "script", compatibility_date: compatDate };
+      if (bindings.length > 0) metadata.bindings = bindings;
+      form.append(
+        "metadata",
+        new Blob([JSON.stringify(metadata)], {
+          type: "application/json",
+        })
+      );
+      if (isEsm) {
+        form.append("worker.js", new Blob([source], { type: "application/javascript+module" }), "worker.js");
+      } else {
+        form.append("script", new Blob([source], { type: "application/javascript" }), "script.js");
+      }
+      response = await fetch(url, {
+        method: "PUT",
+        headers: this.getAuthHeaders(),
+        body: form,
+      });
+    } else {
+      response = await fetch(url, {
+        method: "PUT",
+        headers: {
+          ...this.getAuthHeaders(),
+          "Content-Type": "application/javascript",
+        },
+        body: source,
+      });
+    }
+
+    let payload: CfResponse<{ id?: string }>;
+    try {
+      payload = (await response.json()) as CfResponse<{ id?: string }>;
+    } catch {
+      throw new Error(`部署 Worker 响应异常 (HTTP ${response.status})`);
+    }
+    if (!response.ok || !payload.success) {
+      const detail = this.safeDetail((payload.errors || []).map((e) => e.message).filter(Boolean).join("; "));
+      throw new Error(`部署 Worker 失败 (HTTP ${response.status})：${detail || "上游未返回原因"}`);
+    }
+    return {
+      id: String(payload.result?.id || name),
+      format: isEsm ? "esm" : "sw",
+    };
+  }
+
+  /** 删除单个 Worker 脚本 */
+  async deleteWorkerScript(cfAccountId: string, scriptName: string): Promise<void> {
+    const name = String(scriptName || "").trim();
+    if (!name) throw new Error("Worker 脚本名称不能为空");
+    await this.request(
+      "DELETE",
+      `/accounts/${encodeURIComponent(cfAccountId)}/workers/scripts/${encodeURIComponent(name)}`
+    );
+  }
+
+  /** 列出指定 Zone 的 Workers Routes */
+  async listWorkerRoutes(zoneId: string): Promise<Array<{ id: string; pattern: string; script: string }>> {
+    const res = await this.request<Array<{ id?: string; pattern?: string; script?: string }>>(
+      "GET",
+      `/zones/${encodeURIComponent(zoneId)}/workers/routes`
+    );
+    return (Array.isArray(res) ? res : []).map((r) => ({
+      id: String(r.id || ""),
+      pattern: String(r.pattern || ""),
+      script: String(r.script || ""),
+    }));
+  }
+
+  /** 创建 Zone Worker Route */
+  async createWorkerRoute(zoneId: string, pattern: string, scriptName: string): Promise<{ id: string; pattern: string; script: string }> {
+    const pat = String(pattern || "").trim();
+    const script = String(scriptName || "").trim();
+    if (!pat || !script) throw new Error("路由匹配模式 (pattern) 与目标 Worker 脚本名均为必填");
+    const res = await this.request<{ id?: string }>(
+      "POST",
+      `/zones/${encodeURIComponent(zoneId)}/workers/routes`,
+      undefined,
+      { pattern: pat, script }
+    );
+    return { id: String(res?.id || ""), pattern: pat, script };
+  }
+
+  /** 删除 Zone Worker Route */
+  async deleteWorkerRoute(zoneId: string, routeId: string): Promise<void> {
+    await this.request(
+      "DELETE",
+      `/zones/${encodeURIComponent(zoneId)}/workers/routes/${encodeURIComponent(routeId)}`
+    );
+  }
+
+  /**
+   * 换 IP 联动核心方法：把指定主机名的 A/AAAA 记录指向新 IP（存在则更新，不存在则创建）。
+   * - zoneOrId 支持传 32 位 zone_id，也支持直接传根域名（如 example.com）。
+   * - recordName 支持传相对前缀（如 oregon）、@ 或完整 FQDN。
+   */
+  async upsertARecord(params: {
+    zoneOrId: string;
+    recordName: string;
+    ip: string;
+    proxied?: boolean;
+    ttl?: number;
+    recordType?: "A" | "AAAA";
+  }): Promise<{
+    action: "updated" | "created";
+    zone_id: string;
+    zone_name: string;
+    record_id: string;
+    name: string;
+    type: "A" | "AAAA";
+    old_ip: string | null;
+    ip: string;
+    proxied: boolean;
+  }> {
+    const rtype = (params.recordType || "A").toUpperCase();
+    if (rtype !== "A" && rtype !== "AAAA") {
+      throw new Error("仅支持 A 或 AAAA 记录联动");
+    }
+    const target = String(params.zoneOrId || "").trim().toLowerCase().replace(/\.+$/, "");
+    if (!target) {
+      throw new Error("必须指定 Cloudflare Zone 域名或 Zone ID");
+    }
+    const ip = String(params.ip || "").trim();
+    if (!ip) {
+      throw new Error("目标 IP 地址不能为空");
+    }
+
+    let zoneId = target;
+    let zoneName = "";
+    if (target.includes(".")) {
+      const zones = await this.listZones();
+      const matched = zones.find((z) => z.name.toLowerCase() === target);
+      if (!matched) {
+        throw new Error(`在当前 Cloudflare 账号中未找到域名 ${target}`);
+      }
+      zoneId = matched.id;
+      zoneName = matched.name.toLowerCase();
+    } else {
+      const info = await this.getZone(zoneId);
+      zoneName = String(info.name || "").toLowerCase();
+    }
+
+    const fqdn = toFqdnRecordName(params.recordName || "@", zoneName);
+    const listRes = await this.request<CfDnsRecord[]>(
+      "GET",
+      `/zones/${encodeURIComponent(zoneId)}/dns_records`,
+      { type: rtype, name: fqdn, per_page: 20 }
+    );
+    const existing = (Array.isArray(listRes) ? listRes : []).find(
+      (r) => String(r.name || "").toLowerCase() === fqdn && String(r.type || "").toUpperCase() === rtype
+    );
+    const proxied = Boolean(params.proxied);
+    const payload = {
+      type: rtype,
+      name: fqdn,
+      content: ip,
+      ttl: proxied ? 1 : (Number(params.ttl) > 0 ? Number(params.ttl) : 300),
+      proxied,
+    };
+
+    if (existing) {
+      const updated = await this.request<CfDnsRecord>(
+        "PUT",
+        `/zones/${encodeURIComponent(zoneId)}/dns_records/${encodeURIComponent(existing.id)}`,
+        undefined,
+        payload
+      );
+      return {
+        action: "updated",
+        zone_id: zoneId,
+        zone_name: zoneName,
+        record_id: String(updated?.id || existing.id),
+        name: fqdn,
+        type: rtype,
+        old_ip: existing.content,
+        ip,
+        proxied,
+      };
+    }
+
+    const created = await this.request<CfDnsRecord>(
+      "POST",
+      `/zones/${encodeURIComponent(zoneId)}/dns_records`,
+      undefined,
+      payload
+    );
+    return {
+      action: "created",
+      zone_id: zoneId,
+      zone_name: zoneName,
+      record_id: String(created?.id || ""),
+      name: fqdn,
+      type: rtype,
+      old_ip: null,
+      ip,
+      proxied,
+    };
+  }
+
+  // ──────────────────── Zone 301 / 302 重定向规则（Single Redirects / Rulesets API）────────────────────
+
+  /** 读取 Zone 的 Single Redirect 规则（404 / code 10003 表示尚未创建过规则，返回空数组） */
+  async listRedirectRules(zoneId: string): Promise<Array<{
+    id: string;
+    description: string;
+    expression: string;
+    enabled: boolean;
+    status_code: number;
+    target_url: string;
+    is_dynamic: boolean;
+    preserve_query_string: boolean;
+  }>> {
+    try {
+      const res = await this.request<{
+        rules?: Array<{
+          id?: string;
+          description?: string;
+          expression?: string;
+          enabled?: boolean;
+          action?: string;
+          action_parameters?: {
+            from_value?: {
+              status_code?: number;
+              target_url?: { value?: string; expression?: string };
+              preserve_query_string?: boolean;
+            };
+          };
+        }>;
+      }>("GET", `/zones/${encodeURIComponent(zoneId)}/rulesets/phases/http_request_dynamic_redirect/entrypoint`);
+
+      const rules = Array.isArray(res?.rules) ? res.rules : [];
+      return rules
+        .filter((r) => r.action === "redirect")
+        .map((r) => {
+          const fv = r.action_parameters?.from_value;
+          const staticUrl = fv?.target_url?.value;
+          const exprUrl = fv?.target_url?.expression;
+          return {
+            id: String(r.id || ""),
+            description: String(r.description || ""),
+            expression: String(r.expression || ""),
+            enabled: r.enabled !== false,
+            status_code: Number(fv?.status_code) || 301,
+            target_url: String(staticUrl ?? exprUrl ?? ""),
+            is_dynamic: Boolean(!staticUrl && exprUrl),
+            preserve_query_string: Boolean(fv?.preserve_query_string),
+          };
+        });
+    } catch (e: unknown) {
+      if (e instanceof CfReadError && (e.detail?.http_status === 404 || e.detail?.code === 10003)) {
+        return [];
+      }
+      throw e;
+    }
+  }
+
+  /** 整体保存 Zone 的 Single Redirect 规则列表（PUT entrypoint 会自动创建或更新规则集） */
+  async saveRedirectRules(
+    zoneId: string,
+    rules: Array<{
+      id?: string;
+      description: string;
+      expression: string;
+      enabled: boolean;
+      status_code: number;
+      target_url: string;
+      is_dynamic?: boolean;
+      preserve_query_string?: boolean;
+    }>
+  ) {
+    const payload = {
+      rules: rules.map((r) => ({
+        ...(r.id ? { id: r.id } : {}),
+        action: "redirect",
+        description: r.description || `Redirect -> ${r.target_url}`.slice(0, 120),
+        expression: r.expression,
+        enabled: r.enabled !== false,
+        action_parameters: {
+          from_value: {
+            status_code: r.status_code === 302 ? 302 : 301,
+            target_url: r.is_dynamic ? { expression: r.target_url } : { value: r.target_url },
+            preserve_query_string: Boolean(r.preserve_query_string),
+          },
+        },
+      })),
+    };
+    const res = await this.request<{ rules?: unknown[] }>(
+      "PUT",
+      `/zones/${encodeURIComponent(zoneId)}/rulesets/phases/http_request_dynamic_redirect/entrypoint`,
+      undefined,
+      payload
+    );
+    return res;
   }
 }

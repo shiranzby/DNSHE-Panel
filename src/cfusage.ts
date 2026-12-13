@@ -66,6 +66,7 @@ export const CF_FREE_LIMITS = {
   workersCpuMsPerRequest: 10,
   workerSizeMiB: 64,
   workersPerAccount: 100,
+  workerCronTriggersPerAccount: 5,
   subrequestsPerRequest: 50,
   d1RowsReadPerDay: 5_000_000,
   d1RowsWrittenPerDay: 100_000,
@@ -117,6 +118,7 @@ export interface CfAccountUsage {
     kv_namespaces: number;
     r2_buckets: number;
     worker_scripts: number;
+    worker_crons: number;
     pages_projects: number;
     tunnels: number;
   };
@@ -144,11 +146,26 @@ export interface CfAccountUsage {
   kv_names: string[];
   r2_names: string[];
   pages_names: string[];
+  cron_workers?: string[];
   error?: string;
 }
 
 /* ─────────────────────────── GraphQL 查询 ───────────────────────────
  * 查询最近 7 天（含今天），上游只返回有记录的日期，不填零或把短序列当权限失败。 */
+
+const Q_COMBINED = (acc: string) => `
+query { viewer { accounts(filter:{accountTag:"${acc}"}) {
+  workersInvocationsAdaptive(limit:20, filter:{date_geq:"${utcDate(-6)}", date_leq:"${utcDate()}"}) {
+    sum { requests errors subrequests } dimensions { date } }
+  d1AnalyticsAdaptiveGroups(limit:20, filter:{date_geq:"${utcDate(-6)}", date_leq:"${utcDate()}"}) {
+    sum { rowsRead rowsWritten readQueries writeQueries } dimensions { date } }
+  kvOperationsAdaptiveGroups(limit:200, filter:{date_geq:"${utcDate(-6)}", date_leq:"${utcDate()}"}) {
+    sum { requests } dimensions { date actionType } }
+  r2OperationsAdaptiveGroups(limit:200, filter:{date_geq:"${utcDate(-6)}", date_leq:"${utcDate()}"}) {
+    sum { requests } dimensions { actionType } }
+  r2StorageAdaptiveGroups(limit:2, filter:{date_geq:"${utcDate()}", date_leq:"${utcDate()}"}) {
+    max { payloadSize metadataSize objectCount } dimensions { date } }
+} } }`;
 
 const Q_WORKERS = (acc: string) => `
 query { viewer { accounts(filter:{accountTag:"${acc}"}) {
@@ -209,7 +226,8 @@ function byDateAsc<T extends { date: string }>(rows: T[]): T[] {
 export async function collectAccountUsage(
   client: CloudflareClient,
   acc: { id: number; alias: string; cf_account_id?: string },
-  run: UsageTaskRunner = createUsageLimiter()
+  run: UsageTaskRunner = createUsageLimiter(),
+  options?: { combineGraphql?: boolean }
 ): Promise<CfAccountUsage> {
   const out: CfAccountUsage = {
     account_id: acc.id,
@@ -221,6 +239,7 @@ export async function collectAccountUsage(
       kv_namespaces: 0,
       r2_buckets: 0,
       worker_scripts: 0,
+      worker_crons: 0,
       pages_projects: 0,
       tunnels: 0,
     },
@@ -241,16 +260,46 @@ export async function collectAccountUsage(
 
   const graphKeys = ["workers", "d1", "kv", "r2_ops", "r2_storage"] as const;
   const graphQueries = [Q_WORKERS, Q_D1, Q_KV, Q_R2_OPS, Q_R2_STORAGE];
-  // 重要流量数据无需等待可选资源清单全部返回；队列限制整批最多六个读取。
-  const graphData = Promise.all(graphQueries.map((query, index) => run(async () => {
-    const key = graphKeys[index];
-    try {
-      return await client.cfGraphql(query(cfAccountId));
-    } catch (error) {
-      (out.traffic.issues ??= {})[key] = usageIssue(error);
-      return undefined;
-    }
-  })));
+  const dataNodes = ["workersInvocationsAdaptive", "d1AnalyticsAdaptiveGroups", "kvOperationsAdaptiveGroups", "r2OperationsAdaptiveGroups", "r2StorageAdaptiveGroups"] as const;
+
+  const graphData: Promise<Array<unknown>> = options?.combineGraphql
+    ? (async () => {
+        let combined: unknown = undefined;
+        try {
+          combined = await run(() => client.cfGraphql(Q_COMBINED(cfAccountId)));
+        } catch {
+          combined = undefined;
+        }
+        const results: Array<unknown> = dataNodes.map((node) => (pluck(combined, node) !== null ? combined : undefined));
+        const missingIdx = results
+          .map((val, idx) => (val === undefined ? idx : -1))
+          .filter((idx) => idx >= 0);
+        if (missingIdx.length > 0) {
+          await Promise.all(
+            missingIdx.map((index) =>
+              run(async () => {
+                const key = graphKeys[index];
+                try {
+                  results[index] = await client.cfGraphql(graphQueries[index](cfAccountId));
+                } catch (error) {
+                  (out.traffic.issues ??= {})[key] = usageIssue(error);
+                  results[index] = undefined;
+                }
+              })
+            )
+          );
+        }
+        return results;
+      })()
+    : Promise.all(graphQueries.map((query, index) => run(async () => {
+        const key = graphKeys[index];
+        try {
+          return await client.cfGraphql(query(cfAccountId));
+        } catch (error) {
+          (out.traffic.issues ??= {})[key] = usageIssue(error);
+          return undefined;
+        }
+      })));
   const inventory = <T>(key: keyof CfAccountUsage["counts"], task: () => Promise<T[]>): Promise<T[]> => run(async () => {
     try {
       return await task();
@@ -270,12 +319,16 @@ export async function collectAccountUsage(
     inventory("tunnels", () => client.listTunnels(cfAccountId)),
   ]);
 
+  const cronWorkers = scripts
+    .filter((s) => Array.isArray(s.handlers) && s.handlers.includes("scheduled"))
+    .map((s) => s.id);
   out.counts = {
     zones: zones.length,
     d1_databases: d1.length,
     kv_namespaces: kv.length,
     r2_buckets: r2.length,
     worker_scripts: scripts.length,
+    worker_crons: cronWorkers.length,
     pages_projects: pages.length,
     tunnels: tunnels.length,
   };
@@ -283,6 +336,7 @@ export async function collectAccountUsage(
   out.kv_names = kv.map((k) => k.title);
   out.r2_names = r2.map((b) => b.name);
   out.pages_names = pages.map((p) => p.name);
+  out.cron_workers = cronWorkers;
 
   // D1 file_size = 真实已用存储（上一轮漏看的字段）
   out.storage.d1_detail = d1.map((d) => ({
@@ -295,7 +349,6 @@ export async function collectAccountUsage(
   // ── GraphQL 流量类：并行拉，逐个容错 ──
   try {
     const [wData, dData, kData, r2oData, r2sData] = await graphData;
-    const dataNodes = ["workersInvocationsAdaptive", "d1AnalyticsAdaptiveGroups", "kvOperationsAdaptiveGroups", "r2OperationsAdaptiveGroups", "r2StorageAdaptiveGroups"];
     for (const [index, data] of [wData, dData, kData, r2oData, r2sData].entries()) {
       if (pluck(data, dataNodes[index]) === null && !out.traffic.issues?.[graphKeys[index]]) {
         (out.traffic.issues ??= {})[graphKeys[index]] = { kind: "unavailable", message: "Cloudflare 未返回该账号的数据集，可能受资源范围、数据集可用性或套餐限制；不等同于缺少历史日期" };

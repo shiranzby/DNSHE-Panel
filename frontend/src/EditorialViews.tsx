@@ -125,11 +125,12 @@ interface AssetDirectoryProps extends GroupControl {
   onDns?: (item: EditorialDomain) => void;
   onNs?: (item: EditorialDomain) => void;
   onRenew?: (item: EditorialDomain) => void;
+  onGift?: (item: EditorialDomain) => void;
   onPropagation?: (item: EditorialDomain) => void;
   zones?: boolean;
 }
 
-function AssetDirectory({ groups, selected, onSelect, onClose, onDns, onNs, onRenew, onPropagation, zones = false, ...control }: AssetDirectoryProps) {
+function AssetDirectory({ groups, selected, onSelect, onClose, onDns, onNs, onRenew, onGift, onPropagation, zones = false, ...control }: AssetDirectoryProps) {
   const { query, setQuery } = usePageSearch();
   const [page, setPage] = useState(0);
   const [objectPages, setObjectPages] = useState<Record<number, number>>({});
@@ -197,7 +198,7 @@ function AssetDirectory({ groups, selected, onSelect, onClose, onDns, onNs, onRe
         <div className="ew-inspector-top"><span>{zones ? zoneLabel(inspector.display!) : domainStatusLabel(inspector.display!)}</span><button ref={closeRef} type="button" onClick={close} aria-label={zones ? "关闭 Zone 详情" : "关闭域名详情"}>关闭</button></div>
         <h4>{inspector.display!.full_domain}</h4><p className="ew-inspector-account">{inspector.display!.account_alias || groups.find((group) => group.domains.some((item) => item.id === inspector.display!.id))?.alias}</p>
         <dl className="ew-facts"><div><dt>{zones ? "创建日期" : "注册日期"}</dt><dd>{fmt(inspector.display!.created_at)}</dd></div>{!zones && <div><dt>到期日期</dt><dd>{fmt(inspector.display!.expires_at)}</dd></div>}{!zones && lifeState(inspector.display!) === "unknown" && inspector.display!.status && <div><dt>上游状态</dt><dd>{inspector.display!.status}</dd></div>}<div><dt>{zones ? "托管平台" : "DNS 来源"}</dt><dd>{zones ? "Cloudflare" : inspector.display!.dns_provider || (delegation(inspector.display!) === "default" ? "DNSHE 默认" : delegation(inspector.display!) === "external" ? "外部委派" : "未返回")}</dd></div>{inspector.display!.ns1 && <div><dt>名称服务器 1</dt><dd>{inspector.display!.ns1}</dd></div>}{inspector.display!.ns2 && <div><dt>名称服务器 2</dt><dd>{inspector.display!.ns2}</dd></div>}</dl>
-        <div className="ew-inspector-actions">{onDns && <button type="button" className="is-primary" onClick={() => onDns(inspector.display!)}>DNS 解析</button>}{onNs && <button type="button" onClick={() => onNs(inspector.display!)}>委派设置</button>}{onRenew && <button type="button" onClick={() => onRenew(inspector.display!)}>续期</button>}{onPropagation && <button type="button" onClick={() => onPropagation(inspector.display!)}>传播检查</button>}</div>
+        <div className="ew-inspector-actions">{onDns && <button type="button" className="is-primary" onClick={() => onDns(inspector.display!)}>DNS 解析</button>}{onNs && <button type="button" onClick={() => onNs(inspector.display!)}>委派设置</button>}{onRenew && <button type="button" onClick={() => onRenew(inspector.display!)}>续期</button>}{onGift && <button type="button" onClick={() => onGift(inspector.display!)}>转赠</button>}{onPropagation && <button type="button" onClick={() => onPropagation(inspector.display!)}>传播检查</button>}</div>
       </aside>}
     </div>
   </section>;

@@ -5,9 +5,9 @@
 [![构建自建镜像](https://github.com/shiranzby/DNSHE-Panel/actions/workflows/docker.yml/badge.svg)](https://github.com/shiranzby/DNSHE-Panel/actions/workflows/docker.yml)
 [![许可证: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-DNSHE-Panel 基于 [lioil522/dnshe-manager](https://github.com/lioil522/dnshe-manager) 二次开发。上游已经提供了域名资产看板、Cloudflare 管理、定时同步与续期、通知推送和自建版 Node 适配；本仓库在它之上补齐了概览页指标卡与账户配额、域名注册查重、运行日志、API 密钥集中管理、域名助力与助力记录、**一键委派到 Cloudflare**，并修掉了一批请求竞态与健壮性问题。同一套后端代码同时支持 **Cloudflare Workers** 与 **Docker 自建** 两种部署形态。
+DNSHE-Panel 基于 [lioil522/dnshe-manager](https://github.com/lioil522/dnshe-manager) 二次开发。上游已经提供了域名资产看板、Cloudflare 管理、定时同步与续期、通知推送和自建版 Node 适配；本仓库在它之上补齐了概览页指标卡与账户配额、域名注册查重、运行日志、API 密钥集中管理、域名助力与**跨账号域名过户/赠送**、**一键委派到 Cloudflare（7 个 PSL 根域）**、以及 **Cloudflare 增强工作台（Workers 脚本管理 / Custom Domains 与 Routes 绑定 / GitHub 仓库部署 / 快捷 DNS 与 301/302 重定向）**，并持续优化了免费版 D1 / KV 资源占用与并发分批读取。同一套后端代码同时支持 **Cloudflare Workers** 与 **Docker 自建** 两种部署形态。
 
-**当前版本：设计、数据、卡片三种平级画风。** 可按页面保存偏好，共享顶栏搜索与业务状态；同时完善资产检查器、注册查重、API 密钥工作面、Cloudflare 逐项读取诊断，并新增独立的自动续期工作页。注册成功后的列表同步和续期结果都保留明确的最终一致性与失败语义，不把旧缓存或未知日期伪装成新成功。
+**当前版本：设计、数据、卡片三种平级画风 + Cloudflare 一体化增强工作台。** 可按页面保存画风偏好，共享顶栏搜索与业务状态；Cloudflare 账号支持 API Token 与 Global API Key 双模式鉴权，CF 免费额度采用 5 合 1 GraphQL 并发分批刷新与紧凑多列诊断网格，且面板核心缓存已全面落盘 D1（**零 KV 写入**）。注册成功后的列表同步和续期结果都保留明确的最终一致性与失败语义，不把旧缓存或未知日期伪装成新成功。
 
 先体验真实前端：[GitHub Pages 三画风演示](https://shiranzby.github.io/DNSHE-Panel/)。Pages 直接构建 `frontend/src`，只把 API 请求替换为合成响应，不连接任何 Worker、数据库、Cookie 或 API Token；源码和自建部署说明仍在本仓库中。
 
@@ -65,11 +65,16 @@ DNSHE-Panel 基于 [lioil522/dnshe-manager](https://github.com/lioil522/dnshe-ma
 
 - **DNS 解析管理** — 面板内增删改 DNS 记录（A / AAAA / CNAME / MX / TXT 等），支持批量添加与批量修改
 - **解析线路** — 识别支持按线路解析的根域，行内选择线路
-- **Cloudflare 管理** — 独立标签页绑定 Cloudflare 账号（绑定即在线校验 Token、别名自动取账号名），自动同步 zones；zone 卡支持全部记录类型的增删改与批量操作、橙色云代理开关、控制台深链
+- **Cloudflare 管理与增强工作台** — 独立标签页绑定 Cloudflare 账号，支持 **API Token** 与 **Global API Key（邮箱 + Global Key）** 双鉴权模式与在线校验，顶部统一筛选栏贯穿五大子视图：
+  - **Zones 与解析** — 自动同步 zones，支持全部记录类型的增删改与批量操作、橙色云代理开关、控制台深链，以及**域名/Zone 行内 Worker 绑定直达徽章**（一键跳到对应 Worker 编辑）
+  - **Workers 脚本** — 按账号分组展示与列对齐，支持在线新建、代码编辑、保存部署与删除
+  - **Workers 绑定** — 统一管理 Custom Domains 与 Workers Routes（支持通配路径与 Zone 选择）
+  - **GitHub 部署** — 直接从 GitHub 仓库拉取源码并一键部署为 Cloudflare Worker（支持自定义域、路由与环境变量注入）
+  - **快捷 DNS & 重定向** — 可搜索全高 Zone 列表 + 行内记录/橙云切换 + **Single Redirects（301/302）规则管理** + `POST /api/cf/dns/upsert-a` 快捷更新 A 记录接口
 - **跨站交叉提示** — DNSHE 域名若 NS 已指向 Cloudflare 且已绑定账号，一键跳转定位到对应的 zone 解析面板
-- **一键委派到 Cloudflare** — 面板内直接为该域名创建 Cloudflare zone，并把 Cloudflare 分配的两条 NS 写回 DNSHE 完成委派；**先完成委派，再把待迁移的解析记录列出来让你逐条勾选确认**，不会自动搬运解析。仅对已列入 Public Suffix List 的根域开放（`us.ci` / `cc.cd` / `de5.net` / `ccwu.cc`），其余根域的菜单项置灰并当场写明原因
-- **CF 免费额度** — Workers 请求、D1 读写与存储摘要；七日请求可悬停、聚焦、点按或用方向键逐日查看。全部账号范围显示合计及最高单账号使用率，**不把独立额度伪装成共享额度池**；支持搜索、状态筛选、排序及按需分页，手机使用可展开摘要卡。
-- **逐项读取诊断** — 区分权限、认证、限流、超时、网络、服务未启用与查询失败。整行可展开对应账号详情，沿主页面滚动，不另造一层纵向滚动条；Pages、R2、KV 提供对应管理入口。旧缓存、今日没有操作记录、未返回日期与真实零分别表达，不冒充本次成功。
+- **一键委派到 Cloudflare** — 面板内直接为该域名创建 Cloudflare zone，并把 Cloudflare 分配的两条 NS 写回 DNSHE 完成委派；**先完成委派，再把待迁移的解析记录列出来让你逐条勾选确认**，不会自动搬运解析。仅对已列入 Public Suffix List 的根域开放（`us.ci` / `cc.cd` / `de5.net` / `ccwu.cc` / `l.cd` / `bot.cd` / `bbroot.com`），其余根域的菜单项置灰并当场写明原因
+- **CF 免费额度** — 聚合 Workers 请求 / Cron 触发器、D1 行读行写与存储、KV 四类操作（读/写/删/列）及 R2 存储与近 7 日操作；多账号场景采用 **5 合 1 GraphQL + 每批 3 账号 2 路并发刷新 + 按账号独立缓存叠加**，避免单 Worker 50 子请求撞墙与并发覆盖。全部账号范围显示合计及最高单账号使用率，**不把独立额度伪装成共享额度池**；支持搜索、状态筛选、排序及按需分页，手机使用可展开摘要卡。
+- **逐项读取诊断** — 区分权限、认证、限流、超时、网络、服务未启用与查询失败，采用**紧凑响应式多列网格**（桌面端每行 3~4 项，展开详情时自动通栏阅读）。Pages、R2、KV 提供对应管理入口；旧缓存、今日没有操作记录、未返回日期与真实零分别表达，不冒充本次成功。
 
 ### 注册与助力
 
@@ -77,7 +82,8 @@ DNSHE-Panel 基于 [lioil522/dnshe-manager](https://github.com/lioil522/dnshe-ma
 - **规则多域名查重** — 词库标签（`{字母}` / `{地名城市}` / `{网站App}` …）、自定义前缀与正则过滤自由组合；字母、数字及混合短字符统一进入规则，不另开自动扫描任务。支持顺序检测、暂停／继续／停止与断点续查；单轮最多 20,000 个候选，保留续查游标
 - **查重范围与缓存** — 账号默认全选，展开后复选；主动空选会阻止开始。当前浏览器保存最近 20,000 个域名的真实结果与查询时间，默认复用 24 小时内已确认结果及查重池中 7 天内已注册记录，也可强制重查。失败保留前次已确认结果，不把失败当成可注册或官方预留
 - **自定义排除** — 排除字符、正则及前缀名单只控制哪些候选参与查询，**不代表官方禁止注册**；预留／禁止结论必须来自上游明确响应
-- **域名助力** — 生成/使用助力码把域名升级为永久；助力前弹出确认窗列出将使用的账号与消耗次数，可取消勾选（自己的号给自己的域名助力必然失败）；助力明细与最近助力记录（按助力码聚合、每页 10 条）
+- **域名助力** — 生成/使用助力码把域名升级为永久（调用独立的 `permanent_upgrade/*` 接口，与赠送过户完全隔离）；助力前弹出确认窗列出将使用的账号与消耗次数，可取消勾选（自己的号给自己的域名助力必然失败）；助力明细与最近助力记录（按助力码聚合、每页 10 条）
+- **跨账号域名过户与赠送** — 支持一键站内跨账号过户（自动发起赠送 + 目标账号接收 + 同步本地归属，目标账号配额预检，半途失败保留赠送码）、生成/取消赠送码与输入赠送码接收；查看各账号待处理赠送记录
 
 ### 自动化与安全
 
@@ -92,7 +98,7 @@ DNSHE-Panel 基于 [lioil522/dnshe-manager](https://github.com/lioil522/dnshe-ma
 
 ### 工程化
 
-- **增量复核 + 子请求预算** — 上游 `updated_at` 没变过的域名不再重复查解析记录（稳态每账号只花 1 次子请求），配合按域名分档的预算，手动同步与定时任务都不会撞上 Workers 免费版「单次调用 50 个子请求」的上限（详见 [Worker 子请求上限的处理](#-worker-子请求上限的处理)）
+- **增量复核 + 子请求预算 + 零 KV 写入** — 上游 `updated_at` 没变过的域名不再重复查解析记录（稳态每账号只花 1 次子请求），配合按域名分档的预算，手动同步与定时任务都不会撞上 Workers 免费版「单次调用 50 个子请求」的上限（详见 [Worker 子请求上限的处理](#-worker-子请求上限的处理)）；`cfquota`、`assist:snapshot` 与 `assist:history` 全面落盘 D1 `cache` 表（首次自动只读回迁旧 KV），配合冷启动快速跳过 DDL 与 60 秒会话内存缓存，大幅降低 D1/KV 配额消耗；同时提供 `POST /internal/cron`（`X-Cron-Token` 鉴权）便于统一外部调度中心触发
 - **失败不再静默** — 同步失败会写进运行日志，不再出现「账号凭空消失但日志空白」
 
 ---
@@ -256,6 +262,8 @@ docker compose up -d
 |------|------|--------|
 | `AES_KEY` | AES-GCM 加密密钥，用于加密 API Secret、API 密钥 Secret 与 2FA 密钥 | 自动生成并保存到 `/data/aes.key` |
 | `ADMIN_TOKEN` | 应急后门令牌，忘记密码时的兜底登录方式（也接受其对应的 TOTP 动态码） | 不启用 |
+| `CRON_TOKEN` | 外部调度中心触发 `POST /internal/cron` 时校验的 `X-Cron-Token` 令牌 | 不启用 |
+| `BLOCKED_CF_EMAILS` | 逗号分隔的受保护 Cloudflare 邮箱黑名单，禁止绑定到控制台 | 不启用 |
 | `WEBHOOK_URL` | 通知推送地址 | — |
 | `WEBHOOK_TYPE` | 推送类型：`dingtalk` / `feishu` / `wecom` / `serverchan` / `custom` / `email` | — |
 | `ALLOWED_ORIGIN` | CORS 允许来源（逗号分隔）。自建版前后端同源，无需配置 | — |
@@ -608,7 +616,7 @@ API Token 需含 `Zone:Read` 与 `Zone DNS:Edit`，作用范围建议覆盖要�
 
 ### 为什么有些根域名不能一键委派？
 
-Cloudflare 用 Public Suffix List（PSL）区分「可注册的根域」与「子域」。只有当你的根域本身被列入 PSL，`x.你的根域` 才算一个根域，免费版才能为它建 zone 并把 NS 委派过去；否则 Cloudflare 视其为子域，Free / Pro 会直接拒绝（真正意义上的子域委派是 Enterprise 专属）。DNSHE 提供的根域里目前只有 `us.ci` / `cc.cd` / `de5.net` / `ccwu.cc` 在 PSL 内，所以面板只对这 4 个根开放委派，其余根域的菜单项会置灰并显示具体原因。
+Cloudflare 用 Public Suffix List（PSL）区分「可注册的根域」与「子域」。只有当你的根域本身被列入 PSL，`x.你的根域` 才算一个根域，免费版才能为它建 zone 并把 NS 委派过去；否则 Cloudflare 视其为子域，Free / Pro 会直接拒绝（真正意义上的子域委派是 Enterprise 专属）。DNSHE 提供的根域里目前已列入 DNSHE PSL 段的有 `us.ci` / `cc.cd` / `de5.net` / `ccwu.cc` / `l.cd` / `bot.cd` / `bbroot.com`（共 7 个），所以面板对这 7 个根开放委派，其余根域的菜单项会置灰并显示具体原因。
 
 ---
 

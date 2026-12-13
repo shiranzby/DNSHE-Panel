@@ -97,16 +97,42 @@
 .cf-account-mobile { display: none; }
 .cf-table-scroll-hint { display: none; }
 .cf-reading-status { padding-block: 12px; border-block: 1px solid var(--border-soft); }
-.cf-diagnostics { border-block: 1px solid var(--border-base); }
-.cf-diagnostic-item { color: var(--text-secondary); font-size: 12px; line-height: 1.6; }
-.cf-diagnostic-item + .cf-diagnostic-item { border-top: 1px solid var(--border-soft); }
-.cf-diagnostic-item > summary { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 16px; min-height: 40px; padding: 10px 0; cursor: pointer; list-style: none; }
+.cf-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
+  gap: 8px;
+  padding-block: 10px;
+  border-block: 1px solid var(--border-base);
+}
+.cf-diagnostic-item {
+  border: 1px solid var(--border-base);
+  border-radius: 6px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: 0 12px;
+  min-width: 0;
+}
+.cf-diagnostic-item[open] {
+  grid-column: 1 / -1;
+}
+.cf-diagnostic-item > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 38px;
+  padding: 7px 0;
+  cursor: pointer;
+  list-style: none;
+}
 .cf-diagnostic-item > summary::-webkit-details-marker { display: none; }
-.cf-diagnostic-item > summary::after { content: "+"; margin-left: auto; color: var(--text-muted); }
+.cf-diagnostic-item > summary::after { content: "+"; margin-left: auto; color: var(--text-muted); font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .cf-diagnostic-item[open] > summary::after { content: "−"; }
 .cf-diagnostic-item > summary:focus-visible { outline: 2px solid rgb(var(--accent-rgb)); outline-offset: 2px; }
-.cf-diagnostic-item small { color: var(--text-muted); font-size: 11px; }
-.cf-diagnostic-body { padding: 0 0 14px; display: grid; gap: 10px; overflow-wrap: anywhere; }
+.cf-diagnostic-item small { color: var(--text-muted); font-size: 11px; white-space: nowrap; }
+.cf-diagnostic-body { padding: 4px 0 12px; border-top: 1px solid var(--border-soft); display: grid; gap: 8px; overflow-wrap: anywhere; }
 .cf-diagnostic-body dl { display: grid; gap: 4px; }
 .cf-diagnostic-body dl > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 12px; }
 .cf-diagnostic-body dt { color: var(--text-muted); }

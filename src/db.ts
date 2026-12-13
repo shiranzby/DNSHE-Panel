@@ -1,5 +1,5 @@
 import { DNSHEClient, DNSHEApiError } from "./dnshe";
-import { CloudflareClient } from "./cloudflare";
+import { CloudflareClient, assertNotProtectedCfEmail, parseCloudflareCredential, serializeCloudflareCredential, type CfAuthMode } from "./cloudflare";
 import { DNS_THREE_STATES } from "./dns-provider";
 
 /** 绑定账号的提供商 */
@@ -279,6 +279,22 @@ export type QuotaEntry = { account_id: number; alias: string; [key: string]: unk
  *
  * NOTE: 使用 D1Database 类型替代 any，获得完整的编译期类型检查
  */
+// 按 D1 实例隔离的短期内存缓存（仅在当前 isolate 有效，零跨实例串扰）：
+// 1) schemaReadyDbs：跳过重复 ensureTables() 与 11 条 DDL 写事务
+// 2) sessionValidCache：将同一会话 60 秒内的重复 D1 鉴权查询从 N 次压到 1 次
+const schemaReadyDbs = new WeakMap<D1Database, boolean>();
+const sessionValidCache = new WeakMap<D1Database, Map<string, number>>();
+const SESSION_CACHE_MS = 60_000;
+
+function getSessionCacheMap(db: D1Database): Map<string, number> {
+  let map = sessionValidCache.get(db);
+  if (!map) {
+    map = new Map<string, number>();
+    sessionValidCache.set(db, map);
+  }
+  return map;
+}
+
 export class DatabaseManager {
   private db: D1Database;
   private aesKey?: string;
@@ -291,12 +307,28 @@ export class DatabaseManager {
   /**
    * 自动确保所需的 D1 数据库表结构存在
    *
-   * 返回是否自举成功。调用方（index.ts 的 ensureSchemaOnce）据此决定
-   * 是否缓存结果——失败就不缓存，留给下一次请求重试。
+   * 优化：已存在 7 张核心表时只做轻量只读检查，直接跳过 11 条 DDL 写事务，
+   * 避免冷启动与定时任务产生无意义的 D1 writeQueries。
    */
   async ensureTables(): Promise<boolean> {
+    if (schemaReadyDbs.get(this.db)) return true;
     try {
-      await this.db.batch([
+      const REQUIRED_TABLES = [
+        "accounts",
+        "domains_cache",
+        "logs",
+        "settings",
+        "cache",
+        "api_keys",
+      ];
+      const existingTablesRes = await this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+        .all<{ name: string }>();
+      const existingTables = new Set((existingTablesRes.results || []).map((r) => r.name));
+      const allPresent = REQUIRED_TABLES.every((t) => existingTables.has(t));
+
+      if (!allPresent) {
+        await this.db.batch([
         this.db.prepare(`
           CREATE TABLE IF NOT EXISTS accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -369,8 +401,15 @@ export class DatabaseManager {
         `),
         this.db.prepare(
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_api_keys_account_keyid ON api_keys(account_id, key_id)"
+        ),
+        this.db.prepare(
+          "CREATE INDEX IF NOT EXISTS idx_logs_created_at ON logs(created_at)"
+        ),
+        this.db.prepare(
+          "CREATE INDEX IF NOT EXISTS idx_cache_expires_at ON cache(expires_at)"
         )
-      ]);
+        ]);
+      }
 
       // 兼容已部署的旧数据库：仅在缺少字段时执行一次轻量迁移。
       //
@@ -399,6 +438,7 @@ export class DatabaseManager {
       if (migrations.length > 0) {
         await this.db.batch(migrations.map((sql) => this.db.prepare(sql)));
       }
+      schemaReadyDbs.set(this.db, true);
       return true;
     } catch (e) {
       console.error("Auto ensureTables error:", e);
@@ -495,6 +535,31 @@ export class DatabaseManager {
       console.error("getCache error:", e);
       return null;
     }
+  }
+
+  /** 按精确主键批量读缓存（单次索引查询，分片上限 80 个绑定参数以符合 D1 限制） */
+  async getCacheMany(keys: string[]): Promise<Map<string, string>> {
+    const out = new Map<string, string>();
+    const unique = [...new Set(keys.filter(Boolean))];
+    if (unique.length === 0) return out;
+    const now = Math.floor(Date.now() / 1000);
+    try {
+      const chunkSize = 80;
+      for (let i = 0; i < unique.length; i += chunkSize) {
+        const chunk = unique.slice(i, i + chunkSize);
+        const placeholders = chunk.map(() => "?").join(",");
+        const { results } = await this.db
+          .prepare(`SELECT key, value FROM cache WHERE key IN (${placeholders}) AND expires_at > ?`)
+          .bind(...chunk, now)
+          .all<{ key: string; value: string }>();
+        for (const row of results || []) {
+          out.set(row.key, row.value);
+        }
+      }
+    } catch (e) {
+      console.error("getCacheMany error:", e);
+    }
+    return out;
   }
 
   /**
@@ -717,10 +782,27 @@ export class DatabaseManager {
   async validateSession(token: string): Promise<boolean> {
     if (!token.startsWith(DatabaseManager.SESSION_PREFIX)) return false;
     const digest = await sha256Hex(token);
+    const cacheMap = getSessionCacheMap(this.db);
+    const nowMs = Date.now();
+    const cachedUntil = cacheMap.get(digest);
+    if (cachedUntil && cachedUntil > nowMs) {
+      return true;
+    }
     const stored = await this.getSetting(`sess_${digest}`);
-    if (!stored) return false;
+    if (!stored) {
+      cacheMap.delete(digest);
+      return false;
+    }
     const expiresAt = Number(stored);
-    return Number.isFinite(expiresAt) && expiresAt > Math.floor(Date.now() / 1000);
+    const nowSec = Math.floor(nowMs / 1000);
+    if (!Number.isFinite(expiresAt) || expiresAt <= nowSec) {
+      cacheMap.delete(digest);
+      return false;
+    }
+    const ttlUntil = Math.min(nowMs + SESSION_CACHE_MS, expiresAt * 1000);
+    if (cacheMap.size > 128) cacheMap.clear();
+    cacheMap.set(digest, ttlUntil);
+    return true;
   }
 
   /**
@@ -730,6 +812,7 @@ export class DatabaseManager {
     if (!token || !token.startsWith(DatabaseManager.SESSION_PREFIX)) return;
     try {
       const digest = await sha256Hex(token);
+      getSessionCacheMap(this.db).delete(digest);
       await this.db.prepare("DELETE FROM settings WHERE key = ?").bind(`sess_${digest}`).run();
     } catch (e) {
       console.error("revokeSession error:", e);
@@ -1015,7 +1098,7 @@ export class DatabaseManager {
   async pruneExpiredLogs() {
     try {
       const result = await this.db.prepare(
-        "DELETE FROM logs WHERE created_at < datetime('now', '-30 days')"
+        "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE created_at < datetime('now', '-30 days') ORDER BY id LIMIT 500)"
       ).run();
       const deletedCount = result.meta?.changes || 0;
       if (deletedCount > 0) {
@@ -1048,22 +1131,35 @@ export class DatabaseManager {
    * 添加 API 账户
    * alias 可留空，留空时自动通过 keys/list 接口解析密钥名称 (key_name) 作为别名
    */
-  async addAccount(alias: string, apiKey: string, apiSecret: string, provider: AccountProvider = "dnshe"): Promise<DBAccount> {
+  async addAccount(
+    alias: string,
+    apiKey: string,
+    apiSecret: string,
+    provider: AccountProvider = "dnshe",
+    cfOptions?: { authMode?: CfAuthMode; email?: string }
+  ): Promise<DBAccount> {
     let uniqueKey = apiKey;
     let credential = apiSecret;
     let finalAlias = (alias || "").trim();
 
     if (provider === "cloudflare") {
-      // Cloudflare 账号：apiSecret 即 API Token（apiKey 参数不使用）
-      const cfClient = new CloudflareClient(apiSecret);
-      let verify: { token_id: string; status: string };
+      // Cloudflare 账号：支持 API Token (Bearer) 与 Global API Key (X-Auth-Email + X-Auth-Key)
+      const parsedSpec = cfOptions?.authMode === "global_key"
+        ? { auth_mode: "global_key" as const, email: String(cfOptions.email || "").trim(), api_key: apiSecret }
+        : parseCloudflareCredential(apiSecret);
+      assertNotProtectedCfEmail(parsedSpec.email);
+      credential = serializeCloudflareCredential(parsedSpec);
+
+      const cfClient = new CloudflareClient(credential);
+      let verify: { token_id: string; status: string; email?: string };
       try {
         verify = await cfClient.verifyToken();
       } catch (e: unknown) {
-        throw new Error(`Cloudflare Token 校验失败: ${e instanceof Error ? e.message : "未知错误"}`);
+        throw new Error(`Cloudflare 凭据校验失败: ${e instanceof Error ? e.message : "未知错误"}`);
       }
+      assertNotProtectedCfEmail(verify.email);
       if (verify.status && verify.status.toLowerCase() !== "active") {
-        throw new Error(`Cloudflare Token 状态异常 (${verify.status})，请检查 Token 是否被禁用`);
+        throw new Error(`Cloudflare 凭据状态异常 (${verify.status})，请检查是否被禁用`);
       }
 
       // 别名留空时自动解析 Cloudflare 账号名。
@@ -1088,7 +1184,11 @@ export class DatabaseManager {
         if (!finalAlias) finalAlias = normalizeCfAlias(cfAccount.name || "") || cfAccount.id;
         uniqueKey = `cf:${cfAccount.id}`;
       }
-      if (!finalAlias) finalAlias = `Cloudflare ${String(verify.token_id).slice(0, 8)}`;
+      if (!finalAlias) {
+        finalAlias = parsedSpec.auth_mode === "global_key" && (verify.email || parsedSpec.email)
+          ? (verify.email || parsedSpec.email || "").split("@")[0]
+          : `Cloudflare ${String(verify.token_id).slice(0, 8)}`;
+      }
       if (uniqueKey === apiKey) uniqueKey = `cf:token:${verify.token_id}`;
     } else {
       const client = new DNSHEClient(apiKey, apiSecret);
@@ -1162,7 +1262,13 @@ export class DatabaseManager {
   /**
    * 更新 API 账户（可仅修改别名，或同时更换凭据）
    */
-  async updateAccount(id: number, alias: string, apiKey?: string, apiSecret?: string): Promise<DBAccount> {
+  async updateAccount(
+    id: number,
+    alias: string,
+    apiKey?: string,
+    apiSecret?: string,
+    cfOptions?: { authMode?: CfAuthMode; email?: string }
+  ): Promise<DBAccount> {
     const existing = await this.db.prepare(
       "SELECT alias, api_key, api_secret, provider FROM accounts WHERE id = ?"
     ).bind(id).first();
@@ -1176,20 +1282,26 @@ export class DatabaseManager {
     let finalEncryptedSecret = existingRow.api_secret;
 
     if (existingRow.provider === "cloudflare") {
-      // Cloudflare 账号：apiSecret 即 API Token，只需单独更换 Token；api_key（账号唯一键）保持不变
-      const newToken = (apiSecret || "").trim();
-      if (newToken) {
-        const cfClient = new CloudflareClient(newToken);
+      // Cloudflare 账号：支持更换 Bearer Token 或 Global API Key
+      const newSecret = (apiSecret || "").trim();
+      if (newSecret) {
+        const parsedSpec = cfOptions?.authMode === "global_key"
+          ? { auth_mode: "global_key" as const, email: String(cfOptions.email || "").trim(), api_key: newSecret }
+          : parseCloudflareCredential(newSecret);
+        assertNotProtectedCfEmail(parsedSpec.email);
+        const serialized = serializeCloudflareCredential(parsedSpec);
+        const cfClient = new CloudflareClient(serialized);
         try {
           const verify = await cfClient.verifyToken();
+          assertNotProtectedCfEmail(verify.email);
           if (verify.status && verify.status.toLowerCase() !== "active") {
-            throw new Error(`Token 状态异常 (${verify.status})`);
+            throw new Error(`凭据状态异常 (${verify.status})`);
           }
         } catch (e: unknown) {
           const message = e instanceof Error ? e.message : "未知错误";
-          throw new Error(`无法验证新 Cloudflare Token: ${message}`);
+          throw new Error(`无法验证新 Cloudflare 凭据: ${message}`);
         }
-        finalEncryptedSecret = await encryptText(newToken, this.aesKey);
+        finalEncryptedSecret = await encryptText(serialized, this.aesKey);
       }
     } else {
       // 若提供了新的 API Key/Secret，则校验有效性并加密替换；留空表示保持不变

@@ -56,6 +56,7 @@ export interface AccountUsage {
     kv_namespaces: number;
     r2_buckets: number;
     worker_scripts: number;
+    worker_crons?: number;
     pages_projects: number;
     tunnels: number;
   };
@@ -74,6 +75,7 @@ export interface AccountUsage {
   kv_names: string[];
   r2_names: string[];
   pages_names: string[];
+  cron_workers?: string[];
   error?: string;
 }
 

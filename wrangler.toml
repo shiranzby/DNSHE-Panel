@@ -5,13 +5,13 @@
 name = "dnshe-panel"
 main = "src/index.ts"
 compatibility_date = "2024-04-01"
-workers_dev = false
+workers_dev = true
 preview_urls = false
 
 [assets]
 directory = "./frontend/dist"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*"]
+run_worker_first = ["/api/*", "/internal/*"]
 
 [[d1_databases]]
 binding = "DB"
@@ -39,7 +39,7 @@ id = "f44739ac9544450da6f1b585fdd51fdf"
 #    ② 预算：SYNC_SUBREQUEST_BUDGET = 34，按**域名**截断，剩下的账号留给下一轮。
 #    ⚠️ 改这里/改 syncOneAccountDomains 前先读 README 的「Worker 子请求上限的处理」。
 [triggers]
-crons = ["0 3 * * *"]
+crons = []
 
 [vars]
 # AES_KEY 走 wrangler secret put 注入，用于加密 API Secret、API 密钥 Secret 与 2FA 密钥

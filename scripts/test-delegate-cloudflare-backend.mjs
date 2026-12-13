@@ -42,8 +42,10 @@ async function fixture(options = {}, run) {
   insertAccount.run(1, 'Synthetic DNSHE', 'synthetic-dnshe-key', await encryptText('synthetic-dnshe-secret', env.AES_KEY), 'dnshe');
   insertAccount.run(7, 'Synthetic CF A', options.marker ?? `cf:${targetTag}`, await encryptText('synthetic-cf-token-a', env.AES_KEY), 'cloudflare');
   if (options.secondAccount) insertAccount.run(8, 'Synthetic CF B', `cf:${otherTag}`, await encryptText('synthetic-cf-token-b', env.AES_KEY), 'cloudflare');
+  const rootdomain = options.rootdomain ?? 'cc.cd';
+  const fullDomain = `synthetic-delegate.${rootdomain}`;
   sqlite.prepare('INSERT INTO domains_cache(id,account_id,subdomain,rootdomain,full_domain,status,expires_at) VALUES(?,?,?,?,?,?,?)')
-    .run(domainId, 1, 'synthetic-delegate', 'cc.cd', domain, 'active', '2099-01-01');
+    .run(domainId, 1, 'synthetic-delegate', rootdomain, fullDomain, 'active', '2099-01-01');
   const calls = [];
   const snapshot = options.undelegateSnapshot ?? [
     { id: 501, type: 'A', name: '@', content: '192.0.2.10', ttl: 300 },
@@ -78,11 +80,11 @@ async function fixture(options = {}, run) {
       if (method === 'POST') {
         if (options.createFailure) return json({ success: false, errors: [{ code: 1001, message: 'Synthetic create failure' }] }, 403);
         if (options.existing) return json({ success: false, errors: [{ code: 1061, message: 'Zone already exists (1061)' }] }, 400);
-        return ok(zone(selectedTag, options.noNameservers ? { name_servers: [] } : {}));
+        return ok(zone(selectedTag, { name: fullDomain, ...(options.noNameservers ? { name_servers: [] } : {}) }));
       }
       if (method === 'GET') {
         if (options.listFailure) return json({ success: false, errors: [{ code: 9109, message: 'Synthetic listing denied' }] }, 403);
-        return ok(options.zones ?? [zone(selectedTag)]);
+        return ok(options.zones ?? [zone(selectedTag, { name: fullDomain })]);
       }
     }
     throw new Error(`Unexpected offline request: ${method} ${url.origin}${url.pathname}`);
@@ -286,6 +288,39 @@ await test('undelegate rejects a foreign same-name zone without touching DNSHE N
   assert.equal(dnsWrites().length, 2);
   assert.equal(calls.filter((call) => call.kind === 'cloudflare' && call.method === 'DELETE').length, 0);
 }));
+
+for (const rootdomain of ['l.cd', 'bot.cd', 'bbroot.com']) {
+  await test(`new PSL root ${rootdomain} is accepted for Cloudflare delegation`, () => fixture({ rootdomain }, async ({ calls, dnsWrites, delegate }) => {
+    const result = await delegate();
+    assert.equal(result.status, 200);
+    assert.equal(result.data.success, true);
+    assert.equal(result.data.zone_id, zoneTag);
+    const createCall = calls.find(call => call.kind === 'cloudflare' && call.method === 'POST');
+    assert.equal(createCall.body.name, `synthetic-delegate.${rootdomain}`);
+    assert.equal(dnsWrites().length, 3);
+  }));
+}
+
+await test('non-PSL root cn.mt is rejected before any upstream call', () => fixture({ rootdomain: 'cn.mt' }, async ({ calls, dnsWrites, delegate }) => {
+  const result = await delegate();
+  assert.equal(result.status, 400);
+  assert.equal(result.data.error_code, 'root_not_delegatable');
+  assert.equal(calls.length, 0);
+  assert.equal(dnsWrites().length, 0);
+}));
+
+await test('CF_DELEGATABLE_ROOTS in backend and frontend stay synchronized with all 7 PSL roots', () => {
+  const extract = (filePath) => {
+    const text = readFileSync(path.join(repo, filePath), 'utf8');
+    const match = text.match(/const CF_DELEGATABLE_ROOTS = (\[[^\]]+\]);/);
+    assert(match, `${filePath} must define CF_DELEGATABLE_ROOTS`);
+    return JSON.parse(match[1]);
+  };
+  const backend = extract('src/index.ts');
+  const frontend = extract('frontend/src/App.tsx');
+  assert.deepEqual(backend, frontend);
+  assert.deepEqual([...backend].sort(), ['bbroot.com', 'bot.cd', 'cc.cd', 'ccwu.cc', 'de5.net', 'l.cd', 'us.ci']);
+});
 
 const failed = results.filter(result => !result.passed);
 console.log(JSON.stringify({ passed: results.length - failed.length, failed: failed.length, total: results.length, network: 'mock-only', storage: 'in-memory SQLite', failures: failed }, null, 2));

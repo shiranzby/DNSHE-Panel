@@ -27,8 +27,8 @@ function cfResourceUrl(account: AccountUsage, key: string): string | null {
 }
 
 /** 日序列的日期来自 Cloudflare UTC，不混用本地日期或昨日值。 */
-export function CfQuotaDashboard({ accounts, limits, loading, onRefresh, updatedAt, interfaceStyle }: {
-  accounts: AccountUsage[]; limits: CfLimits | null; loading: boolean; onRefresh: () => void; updatedAt: number;
+export function CfQuotaDashboard({ accounts, limits, loading, refreshProgress, onRefresh, updatedAt, interfaceStyle }: {
+  accounts: AccountUsage[]; limits: CfLimits | null; loading: boolean; refreshProgress?: string; onRefresh: () => void; updatedAt: number;
   interfaceStyle: InterfaceStyle;
 }) {
   const view = interfaceStyle === "data" ? "clear" : "bold";
@@ -46,10 +46,10 @@ export function CfQuotaDashboard({ accounts, limits, loading, onRefresh, updated
         </div>
         <div className="flex items-center gap-3">
           <div className="text-right text-xs text-content-muted" role="status">
-            <p className={model.failed ? "text-red-600 dark:text-red-400" : "text-content-secondary"}>{loading ? (accounts.length ? "正在更新 · 保留当前快照" : "正在更新") : status}</p>
+            <p className={model.failed ? "text-red-600 dark:text-red-400" : "text-content-secondary"}>{loading ? (refreshProgress || (accounts.length ? "正在更新 · 保留当前快照" : "正在更新")) : status}</p>
             <p className="mt-1 tabular-nums">{updatedAt ? `更新于 ${new Date(updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}` : "尚未获取"}</p>
           </div>
-          <button type="button" className={BUTTON} onClick={onRefresh} disabled={loading}>{loading ? "刷新中" : "刷新"}</button>
+          <button type="button" className={BUTTON} onClick={onRefresh} disabled={loading}>{loading ? (refreshProgress ? "分批刷新中" : "刷新中") : "刷新"}</button>
         </div>
       </header>
       <div className="flex flex-wrap items-center gap-3 border-b border-border-base pb-3">
@@ -218,10 +218,53 @@ function AccountDetail({ selected, detailModel, close, mobile = false }: { selec
     {!selected.failed && selected.account.counts.r2_buckets > 0 && !selected.account.traffic.r2_storage && !selected.account.traffic.issues?.r2_storage && <p className="text-xs leading-5 text-content-muted" data-cf-r2-status>R2 · 当前存储快照尚未返回{cfResourceUrl(selected.account, "r2_storage") && <a className="ml-2 underline underline-offset-2" href={cfResourceUrl(selected.account, "r2_storage")!} target="_blank" rel="noopener noreferrer">管理 R2</a>}</p>}
     {selected.maxUsage !== null && <p className={`text-sm ${LEVEL_TEXT[usageLevel(selected.maxUsage)]}`}>最高使用率：{selected.maxMetric} · {selected.maxUsage.toFixed(1)}%</p>}
     <MetricStrip model={detailModel} variant="detail" /><TrendPanel model={detailModel} accountName="当前账号" compact />
-    <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-content-muted">{([{ label: "Zone", key: "zones" }, { label: "D1 库", key: "d1_databases" }, { label: "KV", key: "kv_namespaces" }, { label: "Worker", key: "worker_scripts" }, { label: "Pages", key: "pages_projects" }, { label: "R2", key: "r2_buckets" }] as const).map(({ label, key }) => {
+    {(() => {
+      const todayKey = new Date().toISOString().slice(0, 10);
+      const kvToday = selected.account.traffic.kv?.find((d) => d.date === todayKey) || null;
+      const r2OpsTotal = selected.account.traffic.r2_ops
+        ? selected.account.traffic.r2_ops.reduce((s, x) => s + (Number(x.requests) || 0), 0)
+        : null;
+      const r2Storage = selected.account.traffic.r2_storage;
+      const cronCount = selected.account.counts.worker_crons;
+      return (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+          <div className="p-3 rounded border border-border-base bg-hovered space-y-1">
+            <div className="text-content-muted">Workers Cron</div>
+            <div className="font-semibold tabular-nums text-content-primary">
+              {typeof cronCount === "number" ? `${cronCount} 个定时 Worker` : "—"}
+            </div>
+            <div className="text-[11px] text-content-muted truncate" title={(selected.account.cron_workers || []).join(", ")}>
+              {(selected.account.cron_workers || []).length > 0
+                ? (selected.account.cron_workers || []).slice(0, 3).join(" · ")
+                : "免费版上限 5 Cron 触发器/号"}
+            </div>
+          </div>
+          <div className="p-3 rounded border border-border-base bg-hovered space-y-1">
+            <div className="text-content-muted">KV 今日读写（UTC）</div>
+            <div className="font-semibold tabular-nums text-content-primary">
+              {kvToday ? `读 ${fmtNum(kvToday.read)} / 写 ${fmtNum(kvToday.write)}` : selected.account.traffic.kv ? "今日 0 操作" : "—"}
+            </div>
+            <div className="text-[11px] text-content-muted tabular-nums">
+              {kvToday ? `删 ${fmtNum(kvToday.delete)} · 列 ${fmtNum(kvToday.list)}（限 1,000 写/日）` : "免费限 100k 读 / 1k 写 / 日"}
+            </div>
+          </div>
+          <div className="p-3 rounded border border-border-base bg-hovered space-y-1">
+            <div className="text-content-muted">R2 存储与近 7 日操作</div>
+            <div className="font-semibold tabular-nums text-content-primary">
+              {r2Storage ? `${fmtBytes(r2Storage.bytes)} · ${fmtNum(r2Storage.objects)} 对象` : "—"}
+            </div>
+            <div className="text-[11px] text-content-muted tabular-nums">
+              {r2OpsTotal !== null ? `近 7 日操作 ${fmtNum(r2OpsTotal)} 次（限 10 GB）` : "免费限 10 GB / 月"}
+            </div>
+          </div>
+        </div>
+      );
+    })()}
+    <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-content-muted">{([{ label: "Zone", key: "zones" }, { label: "D1 库", key: "d1_databases" }, { label: "KV", key: "kv_namespaces" }, { label: "Worker", key: "worker_scripts" }, { label: "Cron", key: "worker_crons" }, { label: "Pages", key: "pages_projects" }, { label: "R2", key: "r2_buckets" }] as const).map(({ label, key }) => {
       const issue = selected.account.inventory_issues?.[key];
       const resourceLink = (key === "pages_projects" || key === "r2_buckets" || key === "kv_namespaces") ? cfResourceUrl(selected.account, key) : null;
-      return <div key={label} className="flex gap-2"><dt>{label}</dt><dd className="tabular-nums text-content-secondary">{selected.failed || issue && !issue.cached_at ? "—" : selected.account.counts[key]}{issue?.cached_at ? " · 缓存" : ""}{resourceLink && <a className="ml-1 underline underline-offset-2" href={resourceLink} target="_blank" rel="noopener noreferrer">管理</a>}</dd></div>;
+      const val = selected.account.counts[key];
+      return <div key={label} className="flex gap-2"><dt>{label}</dt><dd className="tabular-nums text-content-secondary">{selected.failed || (issue && !issue.cached_at) || val === undefined ? "—" : val}{issue?.cached_at ? " · 缓存" : ""}{resourceLink && <a className="ml-1 underline underline-offset-2" href={resourceLink} target="_blank" rel="noopener noreferrer">管理</a>}</dd></div>;
     })}</dl>
   </div>;
 }
@@ -278,21 +321,26 @@ function AccountTable({ model, limits, today, summary = false }: { model: QuotaM
       <thead className="bg-elevated text-xs text-content-secondary"><tr>
         <th className="px-4 py-3 text-left font-medium">账号</th><th className="px-3 py-3 text-right font-medium whitespace-nowrap">今日请求</th><th className="px-3 py-3 text-right font-medium whitespace-nowrap">D1 行读</th>
         {!summary && <th className="px-3 py-3 text-right font-medium whitespace-nowrap">D1 行写</th>}{!summary && <th className="px-3 py-3 text-right font-medium whitespace-nowrap">D1 存储</th>}
+        {!summary && <th className="px-3 py-3 text-right font-medium whitespace-nowrap">KV 读/写</th>}{!summary && <th className="px-3 py-3 text-right font-medium whitespace-nowrap">R2 / Cron</th>}
         <th className="px-3 py-3 text-right font-medium whitespace-nowrap">最高使用率</th><th className="px-3 py-3 text-left font-medium">状态</th><th className="px-4 py-3 text-right font-medium">详情</th>
       </tr></thead>
       <tbody>{visible.map((row) => {
         const status = rowStatus(row), open = selectedId === row.account.account_id, detailId = "cf-account-detail";
+        const kvRow = row.account.traffic.kv?.find((d) => d.date === today) || null;
+        const kvCell = row.failed ? "—" : kvRow ? `${fmtShort(kvRow.read)}/${fmtShort(kvRow.write)}` : row.account.traffic.kv ? "0/0" : "—";
+        const r2CronCell = row.failed ? "—" : `${row.account.traffic.r2_storage ? fmtBytes(row.account.traffic.r2_storage.bytes) : "—"} · ${typeof row.account.counts.worker_crons === "number" ? `${row.account.counts.worker_crons}C` : "—"}`;
         return <Fragment key={row.account.account_id}><tr tabIndex={0} aria-expanded={open} aria-controls={open ? detailId : undefined} aria-label={`${row.account.alias}，按 Enter 查看详情`} onClick={(event) => { if ((event.target as HTMLElement).closest("button, a, input, select, textarea, summary, details")) return; selectRow(row, event.currentTarget); }} onKeyDown={(event) => handleRowKeyDown(event, row)} className={`cf-account-row border-t border-border-soft ${open ? "bg-primary-soft" : "hover:bg-hovered"}`} data-cf-account-id={row.account.account_id}>
           <td className="px-4 py-3 text-content-primary"><span className="block break-all">{row.account.alias}</span></td>
           <td className="px-3 py-3 text-right tabular-nums text-content-primary whitespace-nowrap">{format(row.metrics.requests.value)}</td><td className="px-3 py-3 text-right tabular-nums text-content-primary whitespace-nowrap">{format(row.metrics.rowsRead.value)}</td>
           {!summary && <td className="px-3 py-3 text-right tabular-nums text-content-primary whitespace-nowrap">{format(row.metrics.rowsWritten.value)}</td>}{!summary && <td className="px-3 py-3 text-right tabular-nums text-content-primary whitespace-nowrap">{format(row.metrics.storage.value, true)}</td>}
+          {!summary && <td className="px-3 py-3 text-right tabular-nums text-content-secondary whitespace-nowrap">{kvCell}</td>}{!summary && <td className="px-3 py-3 text-right tabular-nums text-content-secondary whitespace-nowrap">{r2CronCell}</td>}
           <td className={`px-3 py-3 text-right tabular-nums whitespace-nowrap ${LEVEL_TEXT[usageLevel(row.maxUsage)]}`}>
             <span className="inline-flex items-baseline gap-2"><span className="text-xs text-content-muted" data-cf-max-metric>{METRIC_SHORT[row.maxMetric] ?? row.maxMetric}</span><span>{row.maxUsage === null ? "—" : `${row.maxUsage.toFixed(1)}%`}</span></span>
           </td>
           <td className={`px-3 py-3 text-xs whitespace-nowrap ${status.tone}`}>{status.text}</td>
           <td className="px-4 py-1 text-right"><button type="button" className={BUTTON} aria-expanded={open} aria-controls={detailId} aria-label={`查看 ${row.account.alias} 用量详情`}
             onClick={(event) => { event.stopPropagation(); selectRow(row, event.currentTarget); }}>{open ? "收起" : "查看"}</button></td>
-        </tr>{open && selected && detailModel && <tr className="cf-account-detail-row" aria-live="polite"><td colSpan={summary ? 6 : 8} className="p-0"><AccountDetail selected={selected} detailModel={detailModel} close={close} /></td></tr>}</Fragment>;
+        </tr>{open && selected && detailModel && <tr className="cf-account-detail-row" aria-live="polite"><td colSpan={summary ? 6 : 10} className="p-0"><AccountDetail selected={selected} detailModel={detailModel} close={close} /></td></tr>}</Fragment>;
       })}</tbody>
     </table></div>
     <div className="cf-account-mobile" aria-label="账号用量摘要列表">

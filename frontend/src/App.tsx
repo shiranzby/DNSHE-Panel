@@ -40,8 +40,10 @@ import {
   Rocket,
   Lock,
   Filter,
-  RotateCcw
+  RotateCcw,
+  ArrowRightLeft
 } from "lucide-react";
+import { CfEnhancements, type CfSubView, type OpenWorkerRequest, type WorkerCustomDomainItem } from "./CfEnhancements";
 import { toASCII, hasNonASCII, toUnicode } from "./punycode";
 /* CF 免费额度页：类型与图表件在 ./CfUsage，页面本体在 ./CfQuotaPage */
 import type { AccountUsage, CfLimits } from "./CfUsage";
@@ -442,16 +444,16 @@ const DEFAULT_LINE_PROVIDERS = ["1"];
  * 才算根域，免费版才能为它建 full setup zone 并把 NS 委派过去；否则 CF 视其为
  * 子域，Free/Pro 直接拒绝（真委派要 Enterprise）。
  *
- * DNSHE 的 9 个根里只有这 4 个进了 PSL 的 PRIVATE 段（提交者标注
- * `DNSHE : https://www.dnshe.com`）：us.ci / cc.cd / de5.net / ccwu.cc；
- * 另外 5 个（l.cd / cn.mt / bot.cd / ddns.ge / bbroot.com）不在 PSL 里。
+ * DNSHE 已提交进 PSL 的 PRIVATE 段（标注 `DNSHE : https://www.dnshe.com`）的 7 个根：
+ * us.ci / cc.cd / de5.net / ccwu.cc / l.cd / bot.cd / bbroot.com；
+ * 其余根域（cn.mt / ddns.ge）未纳入本白名单。
  * 复核脚本：`dnshe-deploy/.apitmp/psl-check.py`（每次重拉 PSL，不信任本地副本）。
  *
  * ⚠️ 本表是后端 `src/index.ts` 的 `CF_DELEGATABLE_ROOTS` 的**镜像**，只用来决定
  * 菜单项「可用 / 禁用 + 原因」的渲染；**真正的准入判定在后端**（前端被绕过也进不来）。
- * 两处必须同步，`.apitmp/verify-r19.mjs` 会直接读两个源文件比对集合。
+ * 两处必须同步，回归测试会直接比对两个源文件中的列表。
  */
-const CF_DELEGATABLE_ROOTS = ["us.ci", "cc.cd", "de5.net", "ccwu.cc"];
+const CF_DELEGATABLE_ROOTS = ["us.ci", "cc.cd", "de5.net", "ccwu.cc", "l.cd", "bot.cd", "bbroot.com"];
 
 /** 该域名的根是否可委派（命中则返回命中的根，否则 null） */
 const matchDelegatableRoot = (dom: { full_domain: string; rootdomain: string }): string | null => {
@@ -1098,19 +1100,31 @@ export default function App() {
     setCfCollapsedAccounts(next);
     localStorage.setItem("DNSHE_CF_COLLAPSED_ACCOUNTS", JSON.stringify([...next]));
   };
-  // 绑定 Cloudflare 账号表单（单个 / 批量共用一套 Token 来源）
+  // 绑定 Cloudflare 账号表单（单个 / 批量共用一套 Token 来源；兼容 Global API Key）
   const [cfNewAlias, setCfNewAlias] = useState("");
   const [cfNewToken, setCfNewToken] = useState("");
+  const [cfNewAuthMode, setCfNewAuthMode] = useState<"token" | "global_key">("token");
+  const [cfNewEmail, setCfNewEmail] = useState("");
   /* 🔴 第24轮S：绑定失败必须**行内可见**且**不清空输入**（锐评）。
      原实现只弹 toast，输入框旁边没有任何状态，用户不知道错在哪。 */
   const [cfBindError, setCfBindError] = useState<string>("");
   // Cloudflare 批量绑定：每行一条「api_token [别名]」
   const [cfBatchBindInput, setCfBatchBindInput] = useState("");
   const [cfBatchBindResults, setCfBatchBindResults] = useState<Array<{ api_key: string; alias?: string; success: boolean; message: string }> | null>(null);
-  // 编辑 Cloudflare 账号（换 Token / 改别名）
+  // 编辑 Cloudflare 账号（换 Token / Global Key / 改别名）
   const [cfEditingAccount, setCfEditingAccount] = useState<Account | null>(null);
   const [cfEditAlias, setCfEditAlias] = useState("");
   const [cfEditToken, setCfEditToken] = useState("");
+  const [cfEditAuthMode, setCfEditAuthMode] = useState<"token" | "global_key">("token");
+  const [cfEditEmail, setCfEditEmail] = useState("");
+  const [cfSubView, setCfSubView] = useState<CfSubView>("zones");
+  const [cfStatusFilter, setCfStatusFilter] = useState<"all" | "active" | "pending" | "dnshe" | "external">("all");
+  const [cfSort, setCfSort] = useState<string>(() => {
+    try { return localStorage.getItem("DNSHE_CF_SORT") || "account"; } catch { return "account"; }
+  });
+  const [workerDomains, setWorkerDomains] = useState<WorkerCustomDomainItem[]>([]);
+  const [openWorkerRequest, setOpenWorkerRequest] = useState<OpenWorkerRequest | null>(null);
+  const [cfQuotaProgress, setCfQuotaProgress] = useState<string>("");
   // CF DNS 记录面板（模态框结构同 DNSHE 的 DNS 面板，但没有「解析线路」概念、多了「代理」开关）
   const [cfDnsModalOpen, setCfDnsModalOpen] = useState(false);
   const [cfSelectedZone, setCfSelectedZone] = useState<Domain | null>(null);
@@ -1186,6 +1200,46 @@ export default function App() {
   const [cfBatchEditProxied, setCfBatchEditProxied] = useState(false);
   const [cfBatchEditContents, setCfBatchEditContents] = useState<Record<string, string>>({});
   const [cfEditResults, setCfEditResults] = useState<Array<{ label: string; success: boolean; message: string }> | null>(null);
+
+  // ── 域名转赠 / 接收码 / 一键过户 ──
+  const [giftModalOpen, setGiftModalOpen] = useState(false);
+  const [giftModalTab, setGiftModalTab] = useState<"transfer" | "accept" | "history">("transfer");
+  const [giftDomain, setGiftDomain] = useState<Domain | null>(null);
+  const [giftSendMode, setGiftSendMode] = useState<"internal" | "code">("internal");
+  const [giftTargetAccountId, setGiftTargetAccountId] = useState<string>("");
+  const [giftAcceptAccountId, setGiftAcceptAccountId] = useState<string>("");
+  const [giftAcceptCode, setGiftAcceptCode] = useState("");
+  const [giftLoading, setGiftLoading] = useState(false);
+  const [giftError, setGiftError] = useState("");
+  const [giftResult, setGiftResult] = useState<{
+    mode: "internal" | "code" | "partial" | "cancelled";
+    full_domain: string;
+    code?: string;
+    gift_id?: number | null;
+    expires_at?: string;
+    from_account_id?: number;
+    from_alias?: string;
+    to_alias?: string;
+    message?: string;
+  } | null>(null);
+  const [giftHistory, setGiftHistory] = useState<Array<{
+    account_id: number;
+    alias: string;
+    count: number;
+    error?: string;
+    gifts: Array<{
+      id: number;
+      code?: string;
+      full_domain?: string;
+      status?: string;
+      from_userid?: number;
+      to_userid?: number;
+      expires_at?: string;
+      created_at?: string;
+    }>;
+  }>>([]);
+  const [giftHistoryLoading, setGiftHistoryLoading] = useState(false);
+  const [giftHistoryFilter, setGiftHistoryFilter] = useState<"all" | "pending" | "accepted" | "cancelled">("all");
 
   // DNSHE 系统根域名 (支持动态添加)
   const DEFAULT_ROOT_DOMAINS = [
@@ -1941,18 +1995,31 @@ export default function App() {
         ? `根域名 ${dom.rootdomain} 不在 Public Suffix List，CF 视其为子域名（需企业版）`
         : "";
     const managedInCf = !checkHasDns(dom) && domainKeyCandidates(dom.full_domain).some((k) => cfZoneFullDomainSet.has(k));
+    const boundWorker = findWorkerBindingForDomain(dom.full_domain);
 
     return (
       <AssetRecord
         key={dom.id}
         name={
-          <button
-            onClick={() => copyToClipboard(dom.full_domain, dom.full_domain)}
-            className={`asset-domain-name font-mono ${dataStyle ? "text-sm font-semibold" : "text-sm sm:text-base font-bold tracking-wide"} text-content-primary hover:underline text-left`}
-            title={`点击复制：${dom.full_domain}`}
-          >
-            {unicodeDomain}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <button
+              onClick={() => copyToClipboard(dom.full_domain, dom.full_domain)}
+              className={`asset-domain-name font-mono ${dataStyle ? "text-sm font-semibold" : "text-sm sm:text-base font-bold tracking-wide"} text-content-primary hover:underline text-left`}
+              title={`点击复制：${dom.full_domain}`}
+            >
+              {unicodeDomain}
+            </button>
+            {boundWorker && (
+              <button
+                type="button"
+                onClick={() => jumpToWorkerEditor(boundWorker)}
+                title={`已绑定 Cloudflare Worker「${boundWorker.service}」，点击一键跳转编辑源码`}
+                className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-primary-soft text-primary border border-primary/40 hover:bg-primary hover:text-primary-fg transition-colors whitespace-nowrap"
+              >
+                Worker: {boundWorker.service}
+              </button>
+            )}
+          </div>
         }
         status={renderStatusBadge(dom)}
         created={formatDate(dom.created_at, false)}
@@ -2042,6 +2109,18 @@ export default function App() {
                   className="w-full text-left px-3.5 py-2.5 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-700 dark:text-rose-300 flex items-center gap-2 border-t border-border-base"
                 >
                   <RefreshCw className="w-3.5 h-3.5" /> 取消委派并恢复 NS
+                </button>
+              )}
+
+              {!isCfZoneRow && (
+                <button
+                  onClick={() => {
+                    setOpenActionMenuId(null);
+                    handleOpenGiftModal(dom, "transfer");
+                  }}
+                  className="w-full text-left px-3.5 py-2.5 hover:bg-hovered text-content-secondary hover:text-content-primary flex items-center gap-2 border-t border-border-base"
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-content-muted" /> 域名转赠 / 接收码
                 </button>
               )}
               
@@ -2321,27 +2400,151 @@ export default function App() {
    * 这样即使预取还在进行，用户切到该页也**不会看到转圈**，
    * 而是直接看到上一次的数据（或空态），随后静默更新。
    */
-  const fetchCfQuota = async (opts?: { silent?: boolean; force?: boolean }) => {
-    if (!opts?.silent) setLoadingCfQuota(true);
+  const fetchWorkerDomains = async () => {
     try {
-      // force=1 ⇒ 后端绕过 KV 缓存重采（用户点「重新实测」时用）
-      const res = await apiFetch("/api/cf/quota" + (opts?.force ? "?force=1" : ""));
+      const res = await apiFetch("/api/cf/workers/domains?account_id=all");
+      const data = await res.json();
+      if (res.ok && data.success && Array.isArray(data.items)) {
+        setWorkerDomains(data.items as WorkerCustomDomainItem[]);
+      }
+    } catch {
+      // 静默容错，不影响域名列表正常渲染
+    }
+  };
+
+  const jumpToWorkerEditor = (binding: WorkerCustomDomainItem) => {
+    setActiveTab("cloudflare");
+    setCfSubView("workers");
+    setOpenWorkerRequest({
+      accountId: binding.account_id,
+      cfAccountId: binding.cf_account_id,
+      scriptName: binding.service,
+      nonce: Date.now(),
+    });
+  };
+
+  const workerByDomainMap = useMemo(() => {
+    const map = new Map<string, WorkerCustomDomainItem>();
+    for (const item of workerDomains) {
+      const hostKey = String(item.hostname || "").toLowerCase();
+      if (hostKey && !map.has(hostKey)) map.set(hostKey, item);
+      const zoneKey = String(item.zone_name || "").toLowerCase();
+      if (zoneKey && !map.has(zoneKey)) map.set(zoneKey, item);
+    }
+    return map;
+  }, [workerDomains]);
+
+  const findWorkerBindingForDomain = (fullDomain: string): WorkerCustomDomainItem | null => {
+    const clean = String(fullDomain || "").trim().toLowerCase();
+    return workerByDomainMap.get(clean) || null;
+  };
+
+  const fetchCfQuota = async (opts?: { silent?: boolean; force?: boolean }) => {
+    if (!opts?.silent) {
+      setLoadingCfQuota(true);
+      setCfQuotaProgress("");
+    }
+    const mergeBatchAccounts = (acctList: AccountUsage[], refreshedIds: number[]) => {
+      const refreshedSet = new Set<number>(refreshedIds);
+      setCfQuota((prev) => {
+        if (!prev.length || refreshedSet.size === 0) return acctList;
+        const prevById = new Map<number, AccountUsage>(prev.map((a) => [a.account_id, a]));
+        return acctList.map((a) => (refreshedSet.has(a.account_id) ? a : (prevById.get(a.account_id) ?? a)));
+      });
+    };
+    try {
+      if (opts?.force) {
+        // 强刷采用「合体 5合1 GraphQL + 每批 3 账号 + 前端 2 路并发分散请求」：
+        // 每批独立 Worker invocation 仅消耗 ~24 次子请求（远低于 50 硬顶），并发两路大幅缩短总耗时
+        const targetIds = cfAccounts.length > 0 ? cfAccounts.map((a) => a.id) : cfQuota.map((a) => a.account_id);
+        if (targetIds.length > 0) {
+          const batchSize = 3;
+          const chunks: number[][] = [];
+          for (let i = 0; i < targetIds.length; i += batchSize) {
+            chunks.push(targetIds.slice(i, i + batchSize));
+          }
+          let doneCount = 0;
+          let chunkCursor = 0;
+          const runBatch = async () => {
+            while (chunkCursor < chunks.length) {
+              const ids = chunks[chunkCursor++];
+              const res = await apiFetch(`/api/cf/quota?force=1&batch=1&batch_size=${batchSize}&account_ids=${ids.join(",")}`);
+              const data = await res.json();
+              if (!data.success) {
+                if (!opts?.silent) showToast("error", data.message || "拉取 CF 额度失败");
+                continue;
+              }
+              const acctList: AccountUsage[] = Array.isArray(data.accounts) ? data.accounts : [];
+              const refreshedIds: number[] = Array.isArray(data.refreshed_account_ids) ? data.refreshed_account_ids : ids;
+              mergeBatchAccounts(acctList, refreshedIds);
+              setCfLimits(data.limits || null);
+              cfFetchedAtRef.current = Date.now();
+              const generatedAt = Date.parse(data.generated_at || "");
+              setCfUpdatedAt(Number.isFinite(generatedAt) ? generatedAt : cfFetchedAtRef.current);
+              doneCount += ids.length;
+              if (!opts?.silent && doneCount < targetIds.length) {
+                setCfQuotaProgress(`并发分批刷新中 (${Math.min(doneCount, targetIds.length)}/${targetIds.length})…`);
+              }
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(2, chunks.length) }, runBatch));
+          return;
+        }
+      }
+
+      const res = await apiFetch("/api/cf/quota");
       const data = await res.json();
       if (data.success) {
-        // 🔴 successRes 把 payload 平铺在顶层：accounts / limits 都在 data 根上
         setCfQuota(data.accounts || []);
         setCfLimits(data.limits || null);
         cfFetchedAtRef.current = Date.now();
         const generatedAt = Date.parse(data.generated_at || "");
         setCfUpdatedAt(Number.isFinite(generatedAt) ? generatedAt : cfFetchedAtRef.current);
         if (!opts?.silent && data.refresh_error) showToast("error", "刷新未完成，已保留旧快照：" + data.refresh_error);
+        // 若缓存过期（>3账号需分批刷新）或仍有旧预算截断账号，后台静默 2 路并发分批补齐（每批 3 账号）
+        const pendingIds: number[] = Array.isArray(data.pending_account_ids) ? data.pending_account_ids : [];
+        if (pendingIds.length > 0 || data.stale_refresh_needed) {
+          const toRefresh = pendingIds.length > 0
+            ? pendingIds
+            : (Array.isArray(data.accounts) ? (data.accounts as Array<{ account_id: number }>).map((a) => a.account_id) : []);
+          if (toRefresh.length > 0) {
+            void (async () => {
+              const batchSize = 3;
+              const chunks: number[][] = [];
+              for (let i = 0; i < toRefresh.length; i += batchSize) chunks.push(toRefresh.slice(i, i + batchSize));
+              let idx = 0;
+              const worker = async () => {
+                while (idx < chunks.length) {
+                  const ids = chunks[idx++];
+                  try {
+                    const r = await apiFetch(`/api/cf/quota?force=1&batch=1&batch_size=${batchSize}&account_ids=${ids.join(",")}`);
+                    const d = await r.json();
+                    if (!d.success) continue;
+                    const acctList: AccountUsage[] = Array.isArray(d.accounts) ? d.accounts : [];
+                    const refreshedIds: number[] = Array.isArray(d.refreshed_account_ids) ? d.refreshed_account_ids : ids;
+                    mergeBatchAccounts(acctList, refreshedIds);
+                    if (d.limits) setCfLimits(d.limits);
+                    const g = Date.parse(d.generated_at || "");
+                    if (Number.isFinite(g)) setCfUpdatedAt(g);
+                  } catch {
+                    // ignore single batch background error
+                  }
+                }
+              };
+              await Promise.all(Array.from({ length: Math.min(2, chunks.length) }, worker));
+            })();
+          }
+        }
       } else if (!opts?.silent) {
         showToast("error", data.message || "拉取 CF 额度失败");
       }
     } catch {
       if (!opts?.silent) showToast("error", "网络异常，无法获取 CF 额度");
     } finally {
-      if (!opts?.silent) setLoadingCfQuota(false);
+      if (!opts?.silent) {
+        setLoadingCfQuota(false);
+        setCfQuotaProgress("");
+      }
     }
   };
 
@@ -3279,6 +3482,7 @@ export default function App() {
        延迟 1.2s 避开首屏那几个关键请求的带宽竞争。 */
     const timer = window.setTimeout(() => {
       void fetchCfQuota({ silent: true });
+      void fetchWorkerDomains();
     }, 1200);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4144,6 +4348,192 @@ export default function App() {
     );
   };
 
+  // ─────────────────── 域名转赠 / 一键过户 / 接收码 ───────────────────
+  const fetchGifts = async () => {
+    setGiftHistoryLoading(true);
+    try {
+      const res = await apiFetch("/api/gifts");
+      const data = await res.json();
+      if (data.success && Array.isArray(data.accounts)) {
+        setGiftHistory(data.accounts);
+      }
+    } catch {
+      // 转赠记录刷新失败时静默保留现有内容
+    } finally {
+      setGiftHistoryLoading(false);
+    }
+  };
+
+  const handleOpenGiftModal = (dom?: Domain, initialTab?: "transfer" | "accept" | "history") => {
+    const targetDomain = dom || domains.find((d) => d.account_provider !== "cloudflare") || null;
+    setGiftDomain(targetDomain);
+    const nextTab = initialTab ?? (dom ? "transfer" : "accept");
+    setGiftModalTab(nextTab);
+    setGiftError("");
+    setGiftResult(null);
+    setGiftLoading(false);
+
+    // 默认选中一个未耗尽的其它 DNSHE 账号作为一键转赠目标
+    const otherCandidates = registerAccountQuotaOptions.filter(
+      (item) => !targetDomain || item.account.id !== targetDomain.account_id
+    );
+    const firstAvailableTarget = otherCandidates.find((item) => !item.exhausted) || otherCandidates[0];
+    setGiftTargetAccountId(firstAvailableTarget ? String(firstAvailableTarget.account.id) : "");
+    setGiftSendMode(otherCandidates.length > 0 ? "internal" : "code");
+
+    const acceptCandidate = registerAccountQuotaOptions.find((item) => !item.exhausted) || registerAccountQuotaOptions[0];
+    setGiftAcceptAccountId(acceptCandidate ? String(acceptCandidate.account.id) : "");
+
+    setGiftModalOpen(true);
+    void fetchQuotas(true);
+    void fetchGifts();
+  };
+
+  const handleInitiateOrTransferGift = async () => {
+    if (!giftDomain) {
+      setGiftError("请先选择要转赠的 DNSHE 域名");
+      return;
+    }
+    setGiftLoading(true);
+    setGiftError("");
+    setGiftResult(null);
+    try {
+      if (giftSendMode === "internal") {
+        const targetId = parseInt(giftTargetAccountId, 10);
+        if (!Number.isInteger(targetId) || targetId <= 0) {
+          setGiftError("请选择接收转赠的目标 DNSHE 账号");
+          return;
+        }
+        const res = await apiFetch(`/api/domains/${giftDomain.id}/gift-transfer`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_account_id: targetId }),
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          setGiftResult({
+            mode: "internal",
+            full_domain: data.full_domain || giftDomain.full_domain,
+            code: data.code,
+            gift_id: data.gift_id,
+            from_account_id: data.from_account_id,
+            from_alias: data.from_alias,
+            to_alias: data.to_alias,
+            message: data.message,
+          });
+          showToast("success", data.message || `域名 [${giftDomain.full_domain}] 已完成转赠`);
+          void fetchDomains();
+          void fetchQuotas(true);
+          void fetchGifts();
+        } else if (data.partial_created && data.code) {
+          setGiftError(data.message || "目标账号接收失败");
+          setGiftResult({
+            mode: "partial",
+            full_domain: data.full_domain || giftDomain.full_domain,
+            code: data.code,
+            gift_id: data.gift_id,
+            expires_at: data.expires_at,
+            from_account_id: data.from_account_id ?? giftDomain.account_id,
+            from_alias: data.from_alias ?? giftDomain.account_alias,
+            to_alias: data.to_alias,
+            message: data.message,
+          });
+          void fetchGifts();
+        } else {
+          setGiftError(data.message || "一键转赠失败");
+        }
+      } else {
+        const res = await apiFetch(`/api/domains/${giftDomain.id}/gift-initiate`, {
+          method: "POST",
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          setGiftResult({
+            mode: "code",
+            full_domain: data.full_domain || giftDomain.full_domain,
+            code: data.code,
+            gift_id: data.gift_id,
+            expires_at: data.expires_at,
+            from_account_id: data.account_id ?? giftDomain.account_id,
+            from_alias: data.account_alias ?? giftDomain.account_alias,
+            message: data.message,
+          });
+          showToast("success", "转赠接收码已生成");
+          void fetchGifts();
+        } else {
+          setGiftError(data.message || "生成转赠接收码失败");
+        }
+      }
+    } catch {
+      setGiftError("转赠请求发生网络异常");
+    } finally {
+      setGiftLoading(false);
+    }
+  };
+
+  const handleAcceptGiftCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const accountId = parseInt(giftAcceptAccountId, 10);
+    const code = giftAcceptCode.trim().toUpperCase();
+    if (!Number.isInteger(accountId) || accountId <= 0) {
+      setGiftError("请选择要接收域名的 DNSHE 账号");
+      return;
+    }
+    if (!code) {
+      setGiftError("请输入转赠接收码");
+      return;
+    }
+    setGiftLoading(true);
+    setGiftError("");
+    try {
+      const res = await apiFetch("/api/gifts/accept", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, code }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showToast("success", data.message || `已成功接收域名 ${data.full_domain || ""}`);
+        setGiftAcceptCode("");
+        void fetchDomains();
+        void fetchQuotas(true);
+        void fetchGifts();
+      } else {
+        setGiftError(data.message || "接收转赠失败");
+      }
+    } catch {
+      setGiftError("接收转赠请求发生网络异常");
+    } finally {
+      setGiftLoading(false);
+    }
+  };
+
+  const handleCancelGiftRecord = async (accountId: number, giftId: number) => {
+    setActionLoading(`cancel-gift-${accountId}-${giftId}`);
+    setGiftError("");
+    try {
+      const res = await apiFetch("/api/gifts/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ account_id: accountId, gift_id: giftId }),
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showToast("success", data.message || "已撤销该待接收转赠");
+        if (giftResult && giftResult.gift_id === giftId) {
+          setGiftResult({ ...giftResult, mode: "cancelled", message: "该转赠接收码已撤销失效" });
+        }
+        void fetchGifts();
+      } else {
+        showToast("error", data.message || "撤销转赠失败");
+      }
+    } catch {
+      showToast("error", "撤销转赠请求异常");
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   // 一键恢复为系统默认 NS / 清理残留 NS 记录（两者都是删除区域内的 NS 解析记录）
   const handleResetToDefaultNs = async () => {
     if (!nsModalDomain) return;
@@ -4906,19 +5296,6 @@ export default function App() {
     return groups;
   }, [cfAccountList, cfZones, cfAccountFilter]);
 
-  /** Cloudflare 页搜索：账号名命中则整组保留；否则只保留命中的 zone */
-  const filteredCfGroups = useMemo(() => {
-    if (!pageSearchKw) return groupedCfZones;
-    return groupedCfZones
-      .map((g) => {
-        if (kwMatch(g.alias)) return g;
-        const hit = g.zones.filter((z) => kwMatch(z.full_domain, z.status));
-        return hit.length ? { ...g, zones: hit } : null;
-      })
-      .filter((g): g is { accountId: number; alias: string; zones: Domain[] } => g !== null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [groupedCfZones, pageSearchKw]);
-
   // 域名匹配键：Punycode 小写 + 去首尾点（兼容 DNSHE 侧偶发的「.ddns.ge」空前缀形态）
   const normalizeDomainKey = (value: string): string =>
     toASCII(String(value || "").trim().toLowerCase()).replace(/^\.+|\.+$/g, "");
@@ -4950,6 +5327,43 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [domains]
   );
+
+  /** Cloudflare 页搜索 + 状态/来源筛选 + 排序（与域名列表三列筛选对齐） */
+  const filteredCfGroups = useMemo(() => {
+    const sortZones = (list: Domain[]) => {
+      const next = [...list];
+      if (cfSort === "created-desc") next.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
+      else if (cfSort === "created-asc") next.sort((a, b) => String(a.created_at || "").localeCompare(String(b.created_at || "")));
+      else if (cfSort === "name-asc") next.sort((a, b) => String(a.full_domain || "").localeCompare(String(b.full_domain || "")));
+      else if (cfSort === "name-desc") next.sort((a, b) => String(b.full_domain || "").localeCompare(String(a.full_domain || "")));
+      else if (cfSort === "status") {
+        const rank = (s: string) => (String(s || "").toLowerCase() === "active" ? 1 : 0);
+        next.sort((a, b) => rank(a.status) - rank(b.status) || a.full_domain.localeCompare(b.full_domain));
+      }
+      return next;
+    };
+    return groupedCfZones
+      .map((g) => {
+        const aliasHit = Boolean(pageSearchKw) && kwMatch(g.alias);
+        const filtered = g.zones.filter((z) => {
+          const isActive = String(z.status || "").toLowerCase() === "active";
+          const isDnshe = domainKeyCandidates(String(z.full_domain || "")).some((k) => dnsheFullDomainSet.has(k));
+          if (cfStatusFilter === "active" && !isActive) return false;
+          if (cfStatusFilter === "pending" && isActive) return false;
+          if (cfStatusFilter === "dnshe" && !isDnshe) return false;
+          if (cfStatusFilter === "external" && isDnshe) return false;
+          if (pageSearchKw && !aliasHit) {
+            const bw = findWorkerBindingForDomain(z.full_domain);
+            return kwMatch(z.full_domain, z.status, bw?.service || "");
+          }
+          return true;
+        });
+        if ((pageSearchKw || cfStatusFilter !== "all") && filtered.length === 0 && !aliasHit) return null;
+        return { ...g, zones: sortZones(filtered) };
+      })
+      .filter((g): g is { accountId: number; alias: string; zones: Domain[] } => g !== null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupedCfZones, pageSearchKw, cfStatusFilter, cfSort, dnsheFullDomainSet, workerDomains]);
 
   // 批量查询非 DNSHE 注册的 zone 到期时间（RDAP；后端 D1 缓存 7 天）
   const fetchCfExpiry = async (zoneList: Domain[]) => {
@@ -5030,11 +5444,17 @@ export default function App() {
     };
   }, [cfHighlightZoneId, activeTab]);
 
-  // 绑定 Cloudflare 账号（后端会先调 /user/tokens/verify 校验 Token）
+  // 绑定 Cloudflare 账号（兼容 API Token 与 Global API Key）
   const handleCfAddAccount = async () => {
     if (!cfNewToken.trim()) {
-      showToast("error", "请填写 Cloudflare API Token");
+      showToast("error", cfNewAuthMode === "global_key" ? "请填写 Global API Key" : "请填写 Cloudflare API Token");
       return;
+    }
+    if (cfNewAuthMode === "global_key") {
+      if (!cfNewEmail.trim()) {
+        setCfBindError("使用 Global API Key 时必须填写账号邮箱");
+        return;
+      }
     }
     setActionLoading("cf-add-account");
     setCfBindError("");
@@ -5042,13 +5462,21 @@ export default function App() {
       const res = await apiFetch("/api/accounts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ provider: "cloudflare", alias: cfNewAlias.trim(), api_token: cfNewToken.trim() })
+        body: JSON.stringify({
+          provider: "cloudflare",
+          alias: cfNewAlias.trim(),
+          api_token: cfNewToken.trim(),
+          auth_mode: cfNewAuthMode,
+          ...(cfNewAuthMode === "global_key" ? { email: cfNewEmail.trim() } : {}),
+        })
       });
       const data = await res.json();
       if (data.success) {
         setBindModalOpen(false);
         setCfNewAlias("");
         setCfNewToken("");
+        setCfNewEmail("");
+        setCfNewAuthMode("token");
         setCfBindError("");
         await fetchAccounts();
         // 后台同步 zones 落库后再刷新（fetchCfZones 在等待函数末尾统一调用）
@@ -5129,13 +5557,23 @@ export default function App() {
     }
   };
 
-  // 修改 Cloudflare 账号（改别名 / 换 Token）
+  // 修改 Cloudflare 账号（改别名 / 换 Token 或 Global Key）
   const handleCfUpdateAccount = async () => {
     if (!cfEditingAccount) return;
+    if (cfEditAuthMode === "global_key" && cfEditToken.trim()) {
+      if (!cfEditEmail.trim()) {
+        showToast("error", "更换为 Global API Key 时必须填写账号邮箱");
+        return;
+      }
+    }
     setActionLoading(`cf-update-account-${cfEditingAccount.id}`);
     try {
       const body: Record<string, string> = { alias: cfEditAlias.trim() };
-      if (cfEditToken.trim()) body.api_token = cfEditToken.trim();
+      if (cfEditToken.trim()) {
+        body.api_token = cfEditToken.trim();
+        body.auth_mode = cfEditAuthMode;
+        if (cfEditAuthMode === "global_key") body.email = cfEditEmail.trim();
+      }
       const res = await apiFetch(`/api/accounts/${cfEditingAccount.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
@@ -5146,6 +5584,8 @@ export default function App() {
         setCfEditingAccount(null);
         setCfEditAlias("");
         setCfEditToken("");
+        setCfEditEmail("");
+        setCfEditAuthMode("token");
         await fetchAccounts();
         if (cfEditToken.trim() && data.account?.id) {
           // 换 Token 后重新同步该账号的 zones
@@ -5645,6 +6085,7 @@ export default function App() {
       : rdapInfo?.expires_at
         ? formatDate(rdapInfo.expires_at, true)
         : "—";
+    const boundWorker = findWorkerBindingForDomain(zone.full_domain);
 
     return (
       <AssetRecord
@@ -5654,13 +6095,25 @@ export default function App() {
         showProvider={isDnsheRegistered}
         highlighted={zone.id === cfHighlightZoneId}
         name={
-          <button
-            onClick={() => copyToClipboard(zone.full_domain, zone.full_domain)}
-            className={`asset-domain-name font-mono ${dataStyle ? "text-sm font-semibold" : "text-sm sm:text-base font-bold tracking-wide"} text-content-primary hover:underline text-left`}
-            title={`点击复制：${zone.full_domain}`}
-          >
-            {unicodeDomain}
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <button
+              onClick={() => copyToClipboard(zone.full_domain, zone.full_domain)}
+              className={`asset-domain-name font-mono ${dataStyle ? "text-sm font-semibold" : "text-sm sm:text-base font-bold tracking-wide"} text-content-primary hover:underline text-left`}
+              title={`点击复制：${zone.full_domain}`}
+            >
+              {unicodeDomain}
+            </button>
+            {boundWorker && (
+              <button
+                type="button"
+                onClick={() => jumpToWorkerEditor(boundWorker)}
+                title={`已绑定 Worker「${boundWorker.service}」，点击一键跳转编辑源码`}
+                className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-primary-soft text-primary border border-primary/40 hover:bg-primary hover:text-primary-fg transition-colors whitespace-nowrap"
+              >
+                Worker: {boundWorker.service}
+              </button>
+            )}
+          </div>
         }
         status={isActive ? (
             <span className="text-xs px-2.5 py-0.5 rounded-full font-semibold whitespace-nowrap bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/80 dark:text-emerald-400 dark:border-emerald-900/60 flex-shrink-0">
@@ -7026,7 +7479,7 @@ export default function App() {
     propagation: () => setPropagationTarget(null), script: () => setDdnsScript(null),
     dns: () => setDnsModalOpen(false), restoreNs: () => setRestoreNsConfirmOpen(false),
     deleteDomain: () => setDeleteModalDomain(null), delegate: () => setDelegateDomain(null),
-    ns: () => setNsModalOpen(false),
+    gift: () => setGiftModalOpen(false), ns: () => setNsModalOpen(false),
   });
 
   // ===== 未登录：展示登录 / 首次初始化页面 =====
@@ -9082,6 +9535,16 @@ export default function App() {
                 <h2 className="text-xl font-semibold tracking-tight text-content-primary">域名列表</h2>
                 <p className="text-xs text-content-muted mt-1">注册状态、到期时间与 DNS 管理</p>
               </div>
+              {dnsheAccounts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenGiftModal(undefined, "accept")}
+                  className="px-3.5 h-10 rounded text-sm font-semibold bg-elevated hover:bg-hovered text-content-secondary hover:text-content-primary border border-border-base inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <ArrowRightLeft className="w-4 h-4 text-primary" />
+                  <span>域名转赠 / 接收</span>
+                </button>
+              )}
             </div>
             {/* 账号与 DNS 筛选控制器 */}
             {/* 筛选独立一行；统计与动作共用底部工具带，按实际容器预算重排。 */}
@@ -9219,6 +9682,7 @@ export default function App() {
                 onDns={(domain) => { const target = domains.find((item) => item.id === domain.id); if (target) void handleOpenDnsModal(target); }}
                 onNs={(domain) => { const target = domains.find((item) => item.id === domain.id); if (target) void handleOpenNsModal(target); }}
                 onRenew={(domain) => { const target = domains.find((item) => item.id === domain.id); if (target) void handleRenewDomain(target); }}
+                onGift={(domain) => { const target = domains.find((item) => item.id === domain.id); if (target) handleOpenGiftModal(target, "transfer"); }}
               />
             ))}
             {/* 数据风：当前域名列表工作面，保留筛选、分组、导出和行操作。 */}
@@ -9322,15 +9786,38 @@ export default function App() {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="text-xl font-semibold tracking-tight text-content-primary">Cloudflare</h2>
-                <p className="text-xs text-content-muted mt-1">Zone 状态与解析记录</p>
+                <p className="text-xs text-content-muted mt-1">Zone 解析、Workers 脚本与域名绑定、GitHub 部署与快捷 DNS</p>
+              </div>
+              <div role="tablist" aria-label="Cloudflare 功能子视图" className="flex flex-wrap items-center gap-1.5">
+                {([
+                  { key: "zones" as const, label: "Zones 与解析" },
+                  { key: "workers" as const, label: "Workers 脚本" },
+                  { key: "routes" as const, label: "Workers 绑定" },
+                  { key: "github" as const, label: "GitHub 部署" },
+                  { key: "upsert" as const, label: "快捷 DNS" },
+                ]).map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={cfSubView === tab.key}
+                    onClick={() => setCfSubView(tab.key)}
+                    className={`h-8 px-3 rounded text-xs font-semibold border transition-colors whitespace-nowrap ${
+                      cfSubView === tab.key
+                        ? "bg-primary text-primary-fg border-primary"
+                        : "bg-elevated text-content-secondary border-border-base hover:bg-hovered"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
             </div>
-            {/* 顶部：账号筛选与操作按钮 */}
-            {/* 与域名列表共用紧凑统计/动作底带，不改变列数和同步语义。 */}
+
+            {/* 统一顶部筛选与动作栏（与「域名列表」三列对称，且在全部 Cloudflare 子视图间保持同步不跳变） */}
             <div className="asset-filter-bar flex flex-col gap-3 bg-surface border border-border-base rounded p-3 sm:p-4">
-              {/* 第一行：筛选（窄屏各自占满一行，≥sm 横排） */}
-              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 sm:gap-4">
-                <div className="flex items-center gap-2 min-w-0 w-full sm:w-auto sm:flex-1">
+              <div className="asset-filter-controls grid gap-3 sm:gap-4">
+                <div className="flex items-center gap-2 min-w-0">
                   <span className="text-sm font-semibold text-content-secondary flex items-center gap-1.5 whitespace-nowrap flex-shrink-0">
                     <UserCheck className="w-4 h-4 text-primary" /> 选择账号:
                   </span>
@@ -9340,7 +9827,8 @@ export default function App() {
                       setCfAccountFilter(e.target.value);
                       fetchCfZones(e.target.value);
                     }}
-                    className="form-input px-3 h-10 rounded text-sm text-content-secondary flex-1 min-w-0 md:flex-none md:min-w-[12rem]"
+                    className="form-input px-3 h-10 rounded text-sm text-content-secondary flex-1 min-w-0 w-full"
+                    aria-label="筛选 Cloudflare 账号"
                   >
                     <option value="all">全部账号</option>
                     {cfAccountList.map((acc) => (
@@ -9350,63 +9838,123 @@ export default function App() {
                     ))}
                   </select>
                 </div>
-                {/* 列数选择器只在 ≥sm 出现：手机上一律一列，留着只会白占一格（用户原话） */}
-                {dataStyle && cfView === "cards" && <div className="hidden sm:flex items-center gap-2 min-w-0">
-                  <span className="text-xs text-content-muted whitespace-nowrap">每行列数</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm font-semibold text-content-secondary flex items-center gap-1.5 whitespace-nowrap flex-shrink-0">
+                    <Server className="w-4 h-4 text-primary" /> 状态筛选:
+                  </span>
                   <select
-                    value={cfCols}
-                    onChange={(e) => setCfCols(e.target.value)}
-                    className="form-input text-sm px-3 h-10 rounded w-auto min-w-0"
-                    aria-label="Cloudflare 卡片每行列数"
+                    value={cfStatusFilter}
+                    onChange={(e) => setCfStatusFilter(e.target.value as typeof cfStatusFilter)}
+                    className="form-input px-3 h-10 rounded text-sm text-content-secondary flex-1 min-w-0 w-full"
+                    aria-label="筛选 Cloudflare Zone 状态与来源"
                   >
-                    {OVERVIEW_COL_OPTIONS.map((o) => (
-                      <option key={o.value} value={o.value}>{o.label}</option>
-                    ))}
+                    <option value="all">全部状态与来源</option>
+                    <option value="active">仅已激活 Zone</option>
+                    <option value="pending">仅待激活 / 异常</option>
+                    <option value="dnshe">仅 DNSHE 注册</option>
+                    <option value="external">仅外部注册</option>
                   </select>
-                </div>}
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-sm font-semibold text-content-secondary flex items-center gap-1.5 whitespace-nowrap flex-shrink-0">
+                    <Filter className="w-4 h-4 text-primary" /> 排序:
+                  </span>
+                  <select
+                    value={cfSort}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setCfSort(v);
+                      try { localStorage.setItem("DNSHE_CF_SORT", v); } catch { /* ignore */ }
+                    }}
+                    className="form-input px-3 h-10 rounded text-sm text-content-secondary flex-1 min-w-0 w-full"
+                    aria-label="Cloudflare 列表排序方式"
+                  >
+                    <option value="account">按账号分组（默认）</option>
+                    <option value="created-desc">创建时间：新到旧</option>
+                    <option value="created-asc">创建时间：旧到新</option>
+                    <option value="name-asc">名称：A 到 Z</option>
+                    <option value="name-desc">名称：Z 到 A</option>
+                    <option value="status">按状态（待激活优先）</option>
+                  </select>
+                </div>
               </div>
+
               <div className="asset-filter-footer">
                 <div className="asset-filter-summary flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-content-muted font-mono">
-                  <span>
-                  已绑定账号: <span className="text-primary font-bold">{cfAccountList.length}</span> |
-                  托管 zones: <span className="text-emerald-400 font-bold">{cfZones.length}</span> 个
-                  </span>
+                  <span>已绑定账号: <span className="text-primary font-bold">{cfAccountList.length}</span></span>
+                  <span>托管 zones: <span className="text-emerald-400 font-bold">{cfZones.length}</span> 个</span>
+                  {workerDomains.length > 0 && (
+                    <span>Worker 绑定: <span className="text-primary font-bold">{workerDomains.length}</span> 条</span>
+                  )}
+                  {cfSubView === "zones" && dataStyle && cfView === "cards" && (
+                    <span className="hidden sm:inline-flex items-center gap-1.5 ml-2 font-sans">
+                      <span>每行列数</span>
+                      <select
+                        value={cfCols}
+                        onChange={(e) => setCfCols(e.target.value)}
+                        className="form-input text-xs px-2 h-8 rounded w-auto min-w-0"
+                        aria-label="Cloudflare 卡片每行列数"
+                      >
+                        {OVERVIEW_COL_OPTIONS.map((o) => (
+                          <option key={o.value} value={o.value}>{o.label}</option>
+                        ))}
+                      </select>
+                    </span>
+                  )}
                 </div>
 
-              {/* 第二行：动作（窄屏等宽网格，列数 = 按钮数；宽屏右对齐自然宽度）
-                 NOTE: 全部 h-10，同排必须同档，见 §13 / §20。 */}
-              <div
-                className="asset-filter-actions grid gap-2"
-                style={{ gridTemplateColumns: `repeat(${cfZones.length > 0 ? 3 : 2}, minmax(0, 1fr))` }}
-              >
-                <button
-                  onClick={() => exportCfZones("csv")}
-                  className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
-                  aria-label="导出 Cloudflare CSV"
-                  title="导出 Cloudflare zone 为 CSV（域名/账号/状态/DNS/名称服务器/zone id）"
-                >
-                  <Download className="w-3.5 h-3.5 shrink-0" /><span><span className="hidden sm:inline">导出 </span>CSV</span>
-                </button>
-                <button
-                  onClick={handleCfSyncZones}
-                  disabled={cfAccountList.length === 0 || actionLoading === "cf-sync"}
-                  className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${actionLoading === "cf-sync" ? "animate-spin" : ""}`} />
-                  同步
-                </button>
-                {cfZones.length > 0 && (
-                  <button
-                    onClick={cfToggleAllAccounts}
-                    aria-label={cfCollapsedAccounts.size > 0 ? "展开全部 Cloudflare 分组" : "收起全部 Cloudflare 分组"}
-                    className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors"
+                {cfSubView === "zones" && (
+                  <div
+                    className="asset-filter-actions grid gap-2"
+                    style={{ gridTemplateColumns: `repeat(${cfZones.length > 0 ? 3 : 2}, minmax(0, 1fr))` }}
                   >
-                    {cfCollapsedAccounts.size > 0 ? "展开" : "收起"}
-                  </button>
+                    <button
+                      onClick={() => exportCfZones("csv")}
+                      className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                      aria-label="导出 Cloudflare CSV"
+                      title="导出 Cloudflare zone 为 CSV（域名/账号/状态/DNS/名称服务器/zone id）"
+                    >
+                      <Download className="w-3.5 h-3.5 shrink-0" /><span><span className="hidden sm:inline">导出 </span>CSV</span>
+                    </button>
+                    <button
+                      onClick={handleCfSyncZones}
+                      disabled={cfAccountList.length === 0 || actionLoading === "cf-sync"}
+                      className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${actionLoading === "cf-sync" ? "animate-spin" : ""}`} />
+                      同步
+                    </button>
+                    {cfZones.length > 0 && (
+                      <button
+                        onClick={cfToggleAllAccounts}
+                        aria-label={cfCollapsedAccounts.size > 0 ? "展开全部 Cloudflare 分组" : "收起全部 Cloudflare 分组"}
+                        className="px-3 h-10 text-sm font-semibold text-content-secondary hover:text-content-primary bg-elevated hover:bg-hovered border border-border-base rounded flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        {cfCollapsedAccounts.size > 0 ? "展开" : "收起"}
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
-              </div>
             </div>
+
+            {cfSubView !== "zones" ? (
+              <CfEnhancements
+                subView={cfSubView}
+                styleMode={resolvePageStyle(interfaceStyle, "cloudflare", pageStylePreferences)}
+                accountFilter={cfAccountFilter}
+                cfSort={cfSort}
+                cfAccounts={cfAccountList}
+                cfZones={cfZones}
+                openWorkerRequest={openWorkerRequest}
+                onConsumeOpenWorker={() => setOpenWorkerRequest(null)}
+                onWorkerDomainsChanged={() => void fetchWorkerDomains()}
+                apiFetch={apiFetch}
+                showToast={showToast}
+                onGoAccounts={() => setActiveTab("accounts")}
+              />
+            ) : (
+            <>
 
             {/* 设计风：Zone Constellation；数据风保留原有卡片/列表切换。 */}
             {!dataStyle && (loadingCfZones && cfZones.length === 0 ? (
@@ -9493,6 +10041,8 @@ export default function App() {
                 })}
               </div>
             ))}
+            </>
+            )}
           </div>
         )}
 
@@ -9527,14 +10077,41 @@ export default function App() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-content-muted mb-1.5">API Token（留空保持不变）</label>
+                  <label className="block text-xs font-semibold text-content-muted mb-1.5">新凭据鉴权方式（更换凭据时生效）</label>
+                  <select
+                    value={cfEditAuthMode}
+                    onChange={(e) => setCfEditAuthMode(e.target.value === "global_key" ? "global_key" : "token")}
+                    className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
+                  >
+                    <option value="token">API Token (Bearer)</option>
+                    <option value="global_key">Global API Key (Email + Key)</option>
+                  </select>
+                </div>
+                {cfEditAuthMode === "global_key" && (
+                  <div>
+                    <label className="block text-xs font-semibold text-content-muted mb-1.5">Cloudflare 账号邮箱（X-Auth-Email）</label>
+                    <input
+                      type="email"
+                      name="cf-edit-email"
+                      autoComplete="off"
+                      value={cfEditEmail}
+                      onChange={(e) => setCfEditEmail(e.target.value)}
+                      placeholder="your@gmail.com"
+                      className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
+                    />
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-semibold text-content-muted mb-1.5">
+                    {cfEditAuthMode === "global_key" ? "Global API Key（留空保持不变）" : "API Token（留空保持不变）"}
+                  </label>
                   <PasswordInput
                     name="cf-edit-token"
                     autoComplete="new-password"
                     value={cfEditToken}
                     onChange={setCfEditToken}
-                    placeholder="如需更换凭据则填写新的 API Token"
-                    className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary font-mono"
+                    placeholder={cfEditAuthMode === "global_key" ? "如需更换则填写 Global API Key" : "如需更换凭据则填写新的 API Token"}
+                    className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
                   />
                 </div>
                 <p className="text-[11px] text-content-muted leading-relaxed">
@@ -10677,6 +11254,20 @@ export default function App() {
                 {bindProvider === "cloudflare" && bindMode === "single" && (
                   <div className="space-y-4 pt-1">
                     <div>
+                      <label className="block text-xs font-semibold text-content-muted mb-1.5">鉴权方式</label>
+                      <select
+                        value={cfNewAuthMode}
+                        onChange={(e) => {
+                          setCfNewAuthMode(e.target.value === "global_key" ? "global_key" : "token");
+                          if (cfBindError) setCfBindError("");
+                        }}
+                        className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
+                      >
+                        <option value="token">API Token (Bearer)</option>
+                        <option value="global_key">Global API Key（支持 Workers / 全量运维）</option>
+                      </select>
+                    </div>
+                    <div>
                       <label className="block text-xs font-semibold text-content-muted mb-1.5">账户别名（可选，留空自动解析）</label>
                       <input
                         type="text"
@@ -10688,15 +11279,31 @@ export default function App() {
                         className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
                       />
                     </div>
+                    {cfNewAuthMode === "global_key" && (
+                      <div>
+                        <label className="block text-xs font-semibold text-content-muted mb-1.5">Cloudflare 账号邮箱（X-Auth-Email）</label>
+                        <input
+                          type="email"
+                          name="cf-bind-email"
+                          autoComplete="off"
+                          value={cfNewEmail}
+                          onChange={(e) => { setCfNewEmail(e.target.value); if (cfBindError) setCfBindError(""); }}
+                          placeholder="your@gmail.com"
+                          className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
+                        />
+                      </div>
+                    )}
                     <div>
-                      <label className="block text-xs font-semibold text-content-muted mb-1.5">API Token</label>
+                      <label className="block text-xs font-semibold text-content-muted mb-1.5">
+                        {cfNewAuthMode === "global_key" ? "Global API Key" : "API Token"}
+                      </label>
                       <PasswordInput
                         name="cf-bind-token"
                         autoComplete="new-password"
                         value={cfNewToken}
                         onChange={(v) => { setCfNewToken(v); if (cfBindError) setCfBindError(""); }}
-                        placeholder="粘贴 Cloudflare API Token"
-                        className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary font-mono"
+                        placeholder={cfNewAuthMode === "global_key" ? "粘贴 Global API Key" : "粘贴 Cloudflare API Token"}
+                        className="w-full form-input px-3 h-10 rounded text-sm text-content-secondary"
                       />
                       {cfBindError && (
                         <p className="mt-1.5 text-[11px] text-red-600 dark:text-red-400 break-all">
@@ -11218,6 +11825,7 @@ export default function App() {
           accounts={cfQuota}
           limits={cfLimits}
           loading={loadingCfQuota}
+          refreshProgress={cfQuotaProgress}
           onRefresh={() => void fetchCfQuota({ force: true })}
           updatedAt={cfUpdatedAt}
         />}
@@ -13329,6 +13937,464 @@ export default function App() {
         </div>
       )}
 
+      {/* ── 域名转赠 / 接收码 / 一键过户中心 ── */}
+      {giftModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-app-modal="gift"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/55 backdrop-blur-[2px]"
+        >
+          <div className="bg-surface border border-border-base w-full max-w-2xl max-h-[90dvh] rounded overflow-hidden flex flex-col shadow-sm">
+            {/* 头部 */}
+            <div className="bg-elevated px-4 sm:px-6 py-4 flex items-center justify-between gap-2 border-b border-border-base flex-shrink-0">
+              <div className="min-w-0">
+                <h3 className="text-base sm:text-lg font-bold text-content-primary flex items-center gap-2">
+                  <ArrowRightLeft className="text-primary w-5 h-5 flex-shrink-0" />
+                  <span className="truncate">域名转赠与接收</span>
+                </h3>
+                <p className="text-xs text-content-muted mt-0.5 truncate">
+                  {giftModalTab === "transfer" && giftDomain
+                    ? `当前域名：${giftDomain.full_domain}（${giftDomain.account_alias || `账号 #${giftDomain.account_id}`}）`
+                    : "支持站内账号一键过户、生成外部接收码、输入接收码认领与管理待接收记录"}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGiftModalOpen(false)}
+                aria-label="关闭域名转赠弹窗"
+                className="text-content-muted hover:text-content-primary p-2 md:p-1 hover:bg-hovered rounded flex-shrink-0"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* 三页签切换 */}
+            <div className="px-4 sm:px-6 pt-3 flex items-center gap-2 border-b border-border-base pb-3 bg-surface flex-shrink-0">
+              {([
+                { key: "transfer" as const, label: "发起转赠 / 一键过户" },
+                { key: "accept" as const, label: "输入接收码认领" },
+                { key: "history" as const, label: "转赠记录与撤销" },
+              ]).map((t) => (
+                <button
+                  key={t.key}
+                  type="button"
+                  onClick={() => {
+                    setGiftModalTab(t.key);
+                    setGiftError("");
+                    if (t.key === "history") void fetchGifts();
+                  }}
+                  className={`flex-1 min-w-0 h-9 px-2.5 rounded text-xs font-semibold whitespace-nowrap transition-colors border ${
+                    giftModalTab === t.key
+                      ? "bg-primary text-primary-fg border-primary"
+                      : "bg-elevated text-content-secondary border-border-base hover:bg-hovered"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {/* 主体内容 */}
+            <div className="p-4 sm:p-6 overflow-y-auto flex-1 space-y-4">
+              {giftModalTab === "transfer" && (
+                <>
+                  {/* 选择要转赠的源域名（支持在弹窗内切换） */}
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-content-secondary">
+                      要转赠的自有 DNSHE 域名
+                    </label>
+                    <select
+                      value={giftDomain ? String(giftDomain.id) : ""}
+                      onChange={(e) => {
+                        const found = domains.find((d) => String(d.id) === e.target.value && d.account_provider !== "cloudflare") || null;
+                        setGiftDomain(found);
+                        setGiftError("");
+                        setGiftResult(null);
+                        if (found) {
+                          const others = registerAccountQuotaOptions.filter((item) => item.account.id !== found.account_id);
+                          const avail = others.find((item) => !item.exhausted) || others[0];
+                          setGiftTargetAccountId(avail ? String(avail.account.id) : "");
+                        }
+                      }}
+                      className="form-input w-full px-3 h-10 rounded text-sm text-content-primary"
+                    >
+                      <option value="">请选择要转赠的域名…</option>
+                      {domains
+                        .filter((d) => d.account_provider !== "cloudflare")
+                        .map((d) => (
+                          <option key={d.id} value={String(d.id)}>
+                            {d.full_domain}（{d.account_alias || `账号 #${d.account_id}`}）
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  {/* 转赠模式切换 */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setGiftSendMode("internal"); setGiftError(""); }}
+                      className={`h-10 px-3 rounded text-sm font-semibold border transition-colors ${
+                        giftSendMode === "internal"
+                          ? "bg-primary-soft text-primary border-primary"
+                          : "bg-elevated text-content-secondary border-border-base hover:bg-hovered"
+                      }`}
+                    >
+                      一键过户到面板账号
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setGiftSendMode("code"); setGiftError(""); }}
+                      className={`h-10 px-3 rounded text-sm font-semibold border transition-colors ${
+                        giftSendMode === "code"
+                          ? "bg-primary-soft text-primary border-primary"
+                          : "bg-elevated text-content-secondary border-border-base hover:bg-hovered"
+                      }`}
+                    >
+                      仅生成转赠接收码
+                    </button>
+                  </div>
+
+                  {giftSendMode === "internal" ? (
+                    <div className="space-y-3">
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-semibold text-content-secondary">
+                          接收转赠的目标 DNSHE 账号
+                        </label>
+                        <select
+                          value={giftTargetAccountId}
+                          onChange={(e) => { setGiftTargetAccountId(e.target.value); setGiftError(""); }}
+                          className="form-input w-full px-3 h-10 rounded text-sm text-content-primary"
+                        >
+                          <option value="">请选择接收账号…</option>
+                          {registerAccountQuotaOptions
+                            .filter((item) => !giftDomain || item.account.id !== giftDomain.account_id)
+                            .map((item) => (
+                              <option
+                                key={item.account.id}
+                                value={String(item.account.id)}
+                                disabled={item.exhausted}
+                              >
+                                {item.account.alias}
+                                {item.loaded
+                                  ? item.exhausted
+                                    ? `（已用 ${item.used}/${item.total} · 配额已用尽）`
+                                    : `（已用 ${item.used}/${item.total} · 剩余 ${item.available}）`
+                                  : "（配额待刷新）"}
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div className="p-3 rounded border border-border-base bg-hovered text-xs text-content-muted leading-relaxed">
+                        将先校验目标账号实时配额，再由源账号生成转赠接收码并立即由目标账号自动接收；完成后域名归属与解析权限同步过户。若第二步失败，已生成的接收码会保留显示并支持一键撤销。
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-3 rounded border border-border-base bg-hovered text-xs text-content-muted leading-relaxed">
+                      只生成接收码，适合将域名转赠给其他 DNSHE 账户或朋友。对方在收到接收码并使用前，域名仍留在当前账号；对方确认接收前你随时可在「转赠记录与撤销」中撤销该待接收码。
+                    </div>
+                  )}
+
+                  {giftError && (
+                    <div className="p-3.5 rounded border border-rose-200 bg-rose-50 dark:border-rose-900/60 dark:bg-rose-950/40">
+                      <p className="text-xs text-rose-700 dark:text-rose-300 leading-relaxed break-words">{giftError}</p>
+                    </div>
+                  )}
+
+                  {giftResult && (
+                    <div className={`p-3.5 rounded border space-y-2.5 ${
+                      giftResult.mode === "internal"
+                        ? "border-emerald-200 bg-emerald-50 dark:border-emerald-900/60 dark:bg-emerald-950/40"
+                        : giftResult.mode === "cancelled"
+                        ? "border-border-base bg-hovered"
+                        : "border-amber-200 bg-amber-50 dark:border-amber-900/60 dark:bg-amber-950/40"
+                    }`}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-content-primary">
+                          {giftResult.mode === "internal"
+                            ? "站内一键转赠完成"
+                            : giftResult.mode === "code"
+                            ? "转赠接收码已生成（待对方接收）"
+                            : giftResult.mode === "cancelled"
+                            ? "该转赠码已撤销"
+                            : "已生成接收码（目标账号尚未接收成功）"}
+                        </span>
+                        {giftResult.gift_id != null && (
+                          <span className="text-[11px] font-mono text-content-muted">gift #{giftResult.gift_id}</span>
+                        )}
+                      </div>
+                      <div className="text-xs text-content-secondary">
+                        域名：<span className="font-mono font-semibold text-content-primary">{giftResult.full_domain}</span>
+                        {giftResult.mode === "internal" && giftResult.from_alias && giftResult.to_alias && (
+                          <span className="ml-2 text-emerald-700 dark:text-emerald-400">
+                            {giftResult.from_alias} → {giftResult.to_alias}
+                          </span>
+                        )}
+                      </div>
+                      {giftResult.code && giftResult.mode !== "cancelled" && (
+                        <div className="flex items-center gap-2">
+                          <code className="flex-1 min-w-0 font-mono text-xs bg-surface border border-border-base rounded px-3 py-2 text-content-primary truncate">
+                            {giftResult.code}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => copyToClipboard(giftResult.code!, "转赠接收码")}
+                            className="h-8 px-3 rounded text-xs font-semibold bg-elevated hover:bg-hovered text-content-secondary border border-border-base inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Copy className="w-3.5 h-3.5" /> 复制
+                          </button>
+                          {(giftResult.mode === "code" || giftResult.mode === "partial") &&
+                            giftResult.gift_id != null &&
+                            giftResult.from_account_id != null && (
+                            <button
+                              type="button"
+                              onClick={() => handleCancelGiftRecord(giftResult.from_account_id!, giftResult.gift_id!)}
+                              disabled={actionLoading === `cancel-gift-${giftResult.from_account_id}-${giftResult.gift_id}`}
+                              className="h-8 px-3 rounded text-xs font-semibold text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-900/60 hover:bg-rose-50 dark:hover:bg-rose-950/30 whitespace-nowrap disabled:opacity-50"
+                            >
+                              {actionLoading === `cancel-gift-${giftResult.from_account_id}-${giftResult.gift_id}` ? "撤销中…" : "撤销转赠"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {giftResult.expires_at && giftResult.mode !== "internal" && giftResult.mode !== "cancelled" && (
+                        <p className="text-[11px] text-content-muted">有效期至：{giftResult.expires_at}</p>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+
+              {giftModalTab === "accept" && (
+                <form id="gift-accept-form" onSubmit={handleAcceptGiftCode} className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-content-secondary">
+                      接收域名的本面板 DNSHE 账号
+                    </label>
+                    <select
+                      value={giftAcceptAccountId}
+                      onChange={(e) => { setGiftAcceptAccountId(e.target.value); setGiftError(""); }}
+                      className="form-input w-full px-3 h-10 rounded text-sm text-content-primary"
+                    >
+                      <option value="">请选择接收账号…</option>
+                      {registerAccountQuotaOptions.map((item) => (
+                        <option
+                          key={item.account.id}
+                          value={String(item.account.id)}
+                          disabled={item.exhausted}
+                        >
+                          {item.account.alias}
+                          {item.loaded
+                            ? item.exhausted
+                              ? `（已用 ${item.used}/${item.total} · 配额已用尽）`
+                              : `（已用 ${item.used}/${item.total} · 剩余 ${item.available}）`
+                            : "（配额待刷新）"}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-content-secondary">
+                      转赠接收码
+                    </label>
+                    <input
+                      type="text"
+                      value={giftAcceptCode}
+                      onChange={(e) => { setGiftAcceptCode(e.target.value); setGiftError(""); }}
+                      placeholder="粘贴 18 位域名转赠接收码，如 AB12CD34EF56GH78IJ"
+                      className="form-input w-full px-3 h-10 rounded text-sm text-content-primary"
+                    />
+                  </div>
+                  <div className="p-3 rounded border border-border-base bg-hovered text-xs text-content-muted leading-relaxed">
+                    提交后将使用所选账号认领该域名；接收需要消耗目标账号 1 个域名配额，成功后会自动写入本地域名列表并刷新配额。
+                  </div>
+                  {giftError && (
+                    <div className="p-3.5 rounded border border-rose-200 bg-rose-50 dark:border-rose-900/60 dark:bg-rose-950/40">
+                      <p className="text-xs text-rose-700 dark:text-rose-300 leading-relaxed break-words">{giftError}</p>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              {giftModalTab === "history" && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <select
+                      value={giftHistoryFilter}
+                      onChange={(e) => setGiftHistoryFilter(e.target.value as typeof giftHistoryFilter)}
+                      aria-label="筛选转赠记录状态"
+                      className="form-input px-3 h-10 rounded text-sm text-content-secondary"
+                    >
+                      <option value="all">全部状态</option>
+                      <option value="pending">仅待接收 (pending)</option>
+                      <option value="accepted">已接收 (accepted)</option>
+                      <option value="cancelled">已撤销 / 已过期</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => void fetchGifts()}
+                      disabled={giftHistoryLoading}
+                      className="h-10 px-3.5 rounded text-sm font-semibold bg-elevated hover:bg-hovered text-content-secondary border border-border-base inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${giftHistoryLoading ? "animate-spin" : ""}`} />
+                      刷新记录
+                    </button>
+                  </div>
+
+                  {giftHistoryLoading && giftHistory.length === 0 ? (
+                    <div className="flex justify-center py-8">
+                      <RefreshCw className="w-6 h-6 animate-spin text-primary" />
+                    </div>
+                  ) : giftHistory.length === 0 ? (
+                    <div className="text-center py-8 text-xs text-content-muted border border-border-base rounded bg-hovered">
+                      暂无转赠记录
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {giftHistory.map((group) => {
+                        const filteredRows = group.gifts.filter((g) => {
+                          const st = String(g.status || "").toLowerCase();
+                          if (giftHistoryFilter === "all") return true;
+                          if (giftHistoryFilter === "pending") return st === "pending";
+                          if (giftHistoryFilter === "accepted") return st === "accepted";
+                          return st === "cancelled" || st === "canceled" || st === "expired";
+                        });
+                        return (
+                          <div key={group.account_id} className="border border-border-base rounded bg-hovered overflow-hidden">
+                            <div className="px-3.5 py-2.5 border-b border-border-base flex items-center justify-between gap-2 bg-elevated">
+                              <span className="text-xs font-bold text-content-primary truncate">{group.alias}</span>
+                              <span className="text-[11px] text-content-muted whitespace-nowrap">
+                                {group.error ? `读取失败` : `共 ${filteredRows.length} 条`}
+                              </span>
+                            </div>
+                            {group.error ? (
+                              <p className="p-3 text-xs text-rose-600 dark:text-rose-400">{group.error}</p>
+                            ) : filteredRows.length === 0 ? (
+                              <p className="p-3 text-xs text-content-muted">当前筛选下无转赠记录</p>
+                            ) : (
+                              <div className="divide-y divide-border-soft">
+                                {filteredRows.slice(0, 30).map((g) => {
+                                  const st = String(g.status || "").toLowerCase();
+                                  const isPending = st === "pending";
+                                  return (
+                                    <div key={g.id} className="p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                      <div className="min-w-0 space-y-0.5">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                          <span className="font-mono font-semibold text-content-primary">{g.full_domain || `Gift #${g.id}`}</span>
+                                          <span className={`text-xs px-2.5 py-0.5 rounded-full font-semibold whitespace-nowrap border ${
+                                            st === "accepted"
+                                              ? "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/80 dark:text-emerald-400 dark:border-emerald-900/60"
+                                              : isPending
+                                              ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/80 dark:text-amber-400 dark:border-amber-900/60"
+                                              : "bg-surface text-content-muted border-border-base"
+                                          }`}>
+                                            {st === "accepted" ? "已接收" : isPending ? "待接收" : st === "expired" ? "已过期" : st === "cancelled" || st === "canceled" ? "已撤销" : g.status || "未知"}
+                                          </span>
+                                        </div>
+                                        <div className="text-[11px] text-content-muted font-mono flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                                          {g.code && <span>接收码: {g.code}</span>}
+                                          {g.created_at && <span>创建: {g.created_at}</span>}
+                                          {isPending && g.expires_at && <span>过期: {g.expires_at}</span>}
+                                        </div>
+                                      </div>
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        {g.code && (
+                                          <button
+                                            type="button"
+                                            onClick={() => copyToClipboard(g.code!, "转赠接收码")}
+                                            className="h-8 px-2.5 rounded text-xs font-semibold bg-surface hover:bg-hovered text-content-secondary border border-border-base inline-flex items-center gap-1"
+                                          >
+                                            <Copy className="w-3 h-3" /> 复制
+                                          </button>
+                                        )}
+                                        {isPending && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleCancelGiftRecord(group.account_id, g.id)}
+                                            disabled={actionLoading === `cancel-gift-${group.account_id}-${g.id}`}
+                                            className="h-8 px-2.5 rounded text-xs font-semibold text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-900/60 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50"
+                                          >
+                                            {actionLoading === `cancel-gift-${group.account_id}-${g.id}` ? "撤销中…" : "撤销"}
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 页脚 */}
+            <div className="px-4 sm:px-6 py-4 border-t border-border-base bg-elevated flex-shrink-0">
+              {giftModalTab === "transfer" ? (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGiftModalOpen(false)}
+                    disabled={giftLoading}
+                    className="h-10 flex items-center justify-center whitespace-nowrap bg-elevated hover:bg-hovered text-content-secondary border border-border-base rounded text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleInitiateOrTransferGift}
+                    disabled={
+                      giftLoading ||
+                      !giftDomain ||
+                      (giftSendMode === "internal" && !giftTargetAccountId)
+                    }
+                    className="h-10 flex items-center justify-center gap-1.5 whitespace-nowrap bg-primary hover:bg-primary-hover text-primary-fg font-bold rounded text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {giftLoading && <RefreshCw className="w-4 h-4 animate-spin flex-shrink-0" />}
+                    {giftLoading
+                      ? (giftSendMode === "internal" ? "过户中…" : "生成中…")
+                      : (giftSendMode === "internal" ? "确认一键转赠" : "生成转赠接收码")}
+                  </button>
+                </div>
+              ) : giftModalTab === "accept" ? (
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setGiftModalOpen(false)}
+                    disabled={giftLoading}
+                    className="h-10 flex items-center justify-center whitespace-nowrap bg-elevated hover:bg-hovered text-content-secondary border border-border-base rounded text-sm font-semibold disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    关闭
+                  </button>
+                  <button
+                    type="submit"
+                    form="gift-accept-form"
+                    disabled={giftLoading || !giftAcceptAccountId || !giftAcceptCode.trim()}
+                    className="h-10 flex items-center justify-center gap-1.5 whitespace-nowrap bg-primary hover:bg-primary-hover text-primary-fg font-bold rounded text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {giftLoading && <RefreshCw className="w-4 h-4 animate-spin flex-shrink-0" />}
+                    {giftLoading ? "接收中…" : "确认接收域名"}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setGiftModalOpen(false)}
+                  className="w-full h-10 flex items-center justify-center whitespace-nowrap bg-elevated hover:bg-hovered text-content-secondary border border-border-base rounded text-sm font-semibold"
+                >
+                  关闭
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {nsModalOpen && nsModalDomain && (
         <div role="dialog" aria-modal="true" data-app-modal="ns" className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/55 backdrop-blur-[2px]">
           <div className="bg-surface border border-border-base w-full max-w-2xl max-h-[90dvh] rounded overflow-hidden flex flex-col shadow-sm">
@@ -13397,7 +14463,7 @@ export default function App() {
                   <select
                     value={undelegateCfAccountId}
                     onChange={(event) => setUndelegateCfAccountId(event.target.value)}
-                    className="w-full mt-1 px-3 py-2 rounded border border-border-base bg-surface text-content-primary"
+                    className="w-full mt-1 h-10 px-3 text-sm rounded border border-border-base bg-surface text-content-primary"
                   >
                     <option value="">请选择账号</option>
                     {cfAccounts.map((account) => <option key={account.id} value={account.id}>{account.alias}</option>)}

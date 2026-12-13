@@ -24,6 +24,18 @@ for (const route of routes) {
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false, `${route} overflows horizontally`);
 }
 
+// Verify new Cloudflare enhancement sub-views render cleanly with zero errors/overflow
+await page.goto(`${base}/#cloudflare`, { waitUntil: "networkidle" });
+await page.waitForTimeout(180);
+for (const subLabel of ["Workers 脚本", "Workers 绑定", "GitHub 部署", "快捷 DNS", "Zones 与解析"]) {
+  const btn = page.getByRole("button", { name: subLabel }).first();
+  if (await btn.count()) {
+    await btn.click();
+    await page.waitForTimeout(160);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false, `cloudflare subview ${subLabel} overflows horizontally`);
+  }
+}
+
 await page.goto(`${base}/#renewal`, { waitUntil: "networkidle" });
 const shotDir = process.env.PAGES_SHOT_DIR;
 if (shotDir) fs.mkdirSync(shotDir, { recursive: true });

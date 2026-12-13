@@ -5,8 +5,9 @@ import { DatabaseManager, timingSafeEqual, QUOTA_CACHE_KEY } from "./db";
 import type { DBDomain } from "./db";
 import { DNSHEClient, DNSHEApiError } from "./dnshe";
 import type { ApiKeyInfo, CreateDnsRecordParams, DnsRecordInfo, UpdateDnsRecordParams } from "./dnshe";
-import { CloudflareClient, CF_READ_BUDGET_EXHAUSTED, mapZoneToUpstream, zoneIdToNumericId } from "./cloudflare";
+import { CloudflareClient, CF_READ_BUDGET_EXHAUSTED, mapZoneToUpstream, zoneIdToNumericId, assertNotProtectedCfEmail, setBlockedCfEmails, type CfAuthMode } from "./cloudflare";
 import type { CfZoneInfo } from "./cloudflare";
+import { deployWorkerFromGithub } from "./cf-ext";
 import { collectAccountUsage, createUsageLimiter, CF_FREE_LIMITS } from "./cfusage";
 import { parseCfUsageSnapshot, refreshCfUsageOnce, retainCfUsageOnFailure } from "./cfusage-cache";
 import type { CfUsagePayload, CfUsageSnapshot } from "./cfusage-cache";
@@ -49,6 +50,7 @@ type Bindings = {
   AES_KEY?: string;
   WEBHOOK_URL?: string;
   WEBHOOK_TYPE?: string;
+  CRON_TOKEN?: string;
   ADMIN_TOKEN?: string;
   ALLOWED_ORIGIN?: string;
   DEFAULT_API_KEY?: string;
@@ -56,6 +58,8 @@ type Bindings = {
   DEFAULT_API_ALIAS?: string;
   /** 候选实例保护：共享生产 D1/KV 时禁止业务写入。 */
   PREVIEW_READ_ONLY?: string;
+  /** 可选：禁止绑定/写入的受保护 Cloudflare 邮箱（逗号分隔） */
+  BLOCKED_CF_EMAILS?: string;
   /** 域名助力快照缓存（并入自 dnshe-assist） */
   ASSIST_KV?: KVNamespace;
 };
@@ -720,6 +724,9 @@ app.post("/api/auth/logout", async (c) => {
   }
 });
 
+const overviewMemo = new WeakMap<D1Database, { at: number; data: Record<string, unknown> }>();
+const OVERVIEW_MEMO_MS = 15_000;
+
 /**
  * 鉴权中间件 — 验证受保护 API 的 Session 会话 Token
  *
@@ -754,6 +761,7 @@ app.use("/api/*", async (c, next) => {
     try {
       if (await dbManager.validateSession(token)) {
         if (previewWrite) return c.json(errorRes("候选实例为只读预览，业务写入已阻断；请回到日用实例执行此操作", "preview_read_only"), 403);
+        if (!["GET", "HEAD", "OPTIONS"].includes(c.req.method)) overviewMemo.delete(c.env.DB);
         return next();
       }
     } catch (e) {}
@@ -763,6 +771,7 @@ app.use("/api/*", async (c, next) => {
   if (emergencyToken) {
     if (timingSafeEqual(token, emergencyToken) || await verifyTOTP(token, emergencyToken)) {
       if (previewWrite) return c.json(errorRes("候选实例为只读预览，业务写入已阻断；请回到日用实例执行此操作", "preview_read_only"), 403);
+      if (!["GET", "HEAD", "OPTIONS"].includes(c.req.method)) overviewMemo.delete(c.env.DB);
       return next();
     }
   }
@@ -936,14 +945,29 @@ app.post("/api/accounts", async (c) => {
     const body = await c.req.json();
     const provider = body.provider === "cloudflare" ? "cloudflare" : "dnshe";
     const { alias, api_key, api_secret, api_token } = body;
+    const cfAuthMode: CfAuthMode = body.auth_mode === "global_key" ? "global_key" : "token";
+    const cfEmail = String(body.email || "").trim();
 
     let newAccount;
     if (provider === "cloudflare") {
-      if (!api_token) {
-        return c.json(errorRes("参数缺失：api_token 为必填项（Cloudflare API Token，alias 可选，留空将自动解析）", "bad_request"), 400);
+      assertNotProtectedCfEmail(cfEmail);
+      const cfSecret = String(api_token ?? api_key ?? api_secret ?? "").trim();
+      if (!cfSecret) {
+        return c.json(errorRes(
+          cfAuthMode === "global_key"
+            ? "参数缺失：Global API Key 与邮箱为必填项"
+            : "参数缺失：api_token 为必填项（Cloudflare API Token，alias 可选，留空将自动解析）",
+          "bad_request"
+        ), 400);
       }
-      // 绑定过程会先校验 Token（/user/tokens/verify），无效 Token 直接报错不入库
-      newAccount = await dbManager.addAccount(String(alias || "").trim(), "", String(api_token).trim(), "cloudflare");
+      // 绑定过程会先校验凭据（Token 走 /user/tokens/verify，Global Key 走 /user），无效直接报错不入库
+      newAccount = await dbManager.addAccount(
+        String(alias || "").trim(),
+        "",
+        cfSecret,
+        "cloudflare",
+        { authMode: cfAuthMode, email: cfEmail }
+      );
     } else {
       if (!api_key || !api_secret) {
         return c.json(errorRes("参数缺失：api_key, api_secret 为必填项（alias 可选，留空将自动解析）", "bad_request"), 400);
@@ -1063,11 +1087,20 @@ app.put("/api/accounts/:id", async (c) => {
     const body = await c.req.json().catch(() => ({}));
     const alias = String(body.alias || "");
     const apiKey = body.api_key !== undefined ? String(body.api_key) : undefined;
-    // Cloudflare 的 Token 走 api_token 字段，与 DNSHE 的 api_secret 区分开
+    // Cloudflare 的 Token / Global Key 走 api_token 字段，与 DNSHE 的 api_secret 区分开
     const apiToken = body.api_token !== undefined ? String(body.api_token).trim() : undefined;
     const apiSecret = body.api_secret !== undefined ? String(body.api_secret) : undefined;
+    const cfAuthMode: CfAuthMode = body.auth_mode === "global_key" ? "global_key" : "token";
+    const cfEmail = body.email !== undefined ? String(body.email).trim() : undefined;
+    assertNotProtectedCfEmail(cfEmail);
 
-    const updatedAccount = await dbManager.updateAccount(id, alias, apiKey, apiToken ?? apiSecret);
+    const updatedAccount = await dbManager.updateAccount(
+      id,
+      alias,
+      apiKey,
+      apiToken ?? apiSecret,
+      cfAuthMode === "global_key" ? { authMode: "global_key", email: cfEmail } : undefined
+    );
 
     // 若更换了凭据，则后台深度重新同步该账号的域名缓存；仅改别名时只需就地改掉配额缓存里的别名
     const credentialsChanged = Boolean(apiToken) || Boolean(apiKey && apiSecret);
@@ -1456,16 +1489,16 @@ app.post("/api/domains/:id/delete", async (c) => {
  *    时才被 CF 当成根域，免费版才能建 full setup zone 并把 NS 委派过去；否则 CF
  *    视为子域，Free/Pro 直接拒绝（真委派要 Enterprise）。
  *
- * 实测这 4 个根已由 DNSHE 提交进 PSL 的 PRIVATE 段（标注 `DNSHE : https://www.dnshe.com`）：
- *    us.ci / cc.cd / de5.net / ccwu.cc
- * 另 5 个（l.cd / cn.mt / bot.cd / ddns.ge / bbroot.com）不在 PSL 里 ⇒ 不可委派。
+ * 实测以下 7 个根已由 DNSHE 提交进 PSL 的 PRIVATE 段（标注 `DNSHE : https://www.dnshe.com`）：
+ *    us.ci / cc.cd / de5.net / ccwu.cc / l.cd / bot.cd / bbroot.com
+ * 未在 DNSHE PSL 提交的根（如 cn.mt / ddns.ge）不在白名单内 ⇒ 不可委派。
  * 复核脚本：`dnshe-deploy/.apitmp/psl-check.py`（每次重拉 PSL，不信任本地副本）。
  *
  * ⚠️ 前端 `frontend/src/App.tsx` 的 `CF_DELEGATABLE_ROOTS` 是本表的镜像，只用于
  *    「菜单项禁用 + 给出原因」的渲染；**准入判定以后端为准**（前端被绕过也进不来）。
- *    两处必须同步，`.apitmp/verify-r19.mjs` 会直接读两个源文件比对集合。
+ *    两处必须同步，回归测试会直接比对两个源文件中的列表。
  */
-const CF_DELEGATABLE_ROOTS = ["us.ci", "cc.cd", "de5.net", "ccwu.cc"];
+const CF_DELEGATABLE_ROOTS = ["us.ci", "cc.cd", "de5.net", "ccwu.cc", "l.cd", "bot.cd", "bbroot.com"];
 
 /** 判断一个 DNSHE 域名的根是否在白名单内（命中则返回命中的那个根） */
 function findDelegatableRoot(fullDomain: string, rootdomain: string): string | null {
@@ -1508,7 +1541,7 @@ app.post("/api/domains/:id/delegate-cloudflare", async (c) => {
     return c.json(errorRes("未找到域名记录", "not_found"), 404);
   }
 
-  // ① 根域准入：另 5 个根 CF 建不了 zone。挡在这里而不是"发出去再看 403" ——
+  // ① 根域准入：未列入 PSL 白名单的根 CF 建不了 zone。挡在这里而不是"发出去再看 403" ——
   //    省一次必然失败的上游往返，也给前端一个能直接展示的原因。
   const matchedRoot = findDelegatableRoot(domainInfo.full_domain, domainInfo.rootdomain);
   if (!matchedRoot) {
@@ -3306,6 +3339,38 @@ app.post("/api/domains/register", async (c) => {
 
 const ASSIST_SNAPSHOT_KEY = "assist:snapshot";
 const ASSIST_HISTORY_KEY = "assist:history";
+const ASSIST_CACHE_TTL_SECONDS = 365 * 24 * 3600;
+
+/**
+ * 助力快照/历史存储：统一落 D1 `cache` 表，实现零 KV 写入（避免消耗 1,000 次/日 KV 免费写额度）。
+ * 首次读取 D1 为空时自动从旧 ASSIST_KV 回读一次并迁入 D1，向后兼容不丢历史数据。
+ */
+async function readAssistBlob(
+  dbManager: DatabaseManager,
+  legacyKv: KVNamespace | undefined,
+  key: string
+): Promise<string | null> {
+  const fromD1 = await dbManager.getCache(key);
+  if (fromD1 !== null) return fromD1;
+  if (!legacyKv) return null;
+  try {
+    const fromKv = await legacyKv.get(key);
+    if (fromKv) {
+      await dbManager.setCache(key, fromKv, ASSIST_CACHE_TTL_SECONDS).catch(() => undefined);
+    }
+    return fromKv;
+  } catch {
+    return null;
+  }
+}
+
+async function writeAssistBlob(
+  dbManager: DatabaseManager,
+  key: string,
+  value: string
+): Promise<void> {
+  await dbManager.setCache(key, value, ASSIST_CACHE_TTL_SECONDS);
+}
 
 /** 取 DNSHE 客户端（用于需要 DNSHEClient 特有方法的场景） */
 async function dnsheClientFor(dbManager: DatabaseManager, accountId: number) {
@@ -3703,30 +3768,6 @@ async function buildAccountSnapshot(
   };
 }
 
-/**
- * 把单账号的新快照合并回 KV（生成助力码后「立即可见」的关键 —— 不做全量慢同步）。
- * 找不到旧快照就只把这一个账号写进去。
- */
-async function mergeAccountSnapshotIntoKV(
-  kv: { get(key: string): Promise<string | null>; put(key: string, value: string): Promise<void> },
-  snapshotKey: string,
-  fresh: AccountSnapshot
-): Promise<void> {
-  try {
-    const raw = await kv.get(snapshotKey);
-    const snap = raw ? JSON.parse(raw) : { accounts: [], updated_at: "" };
-    const list = (snap.accounts || []) as Array<Record<string, unknown>>;
-    const idx = list.findIndex((a) => Number(a.account_id) === Number(fresh.account_id));
-    if (idx >= 0) list[idx] = fresh;
-    else list.push(fresh);
-    snap.accounts = list;
-    snap.updated_at = new Date().toISOString();
-    await kv.put(snapshotKey, JSON.stringify(snap));
-  } catch (e) {
-    console.error("合并单账号助力快照失败:", e);
-  }
-}
-
 async function fetchAssistSnapshot(dbManager: DatabaseManager): Promise<{
   ok: boolean;
   accounts: Array<Record<string, unknown>>;
@@ -3756,17 +3797,16 @@ async function fetchAssistSnapshot(dbManager: DatabaseManager): Promise<{
   return { ok: true, accounts, updated_at: new Date().toISOString() };
 }
 
-/** GET /api/assist/status —— 读 KV 快照（0 次上游请求） */
+/** GET /api/assist/status —— 读 D1 快照（0 次上游请求，0 次 KV 写入） */
 app.get("/api/assist/status", async (c) => {
-  const kv = c.env.ASSIST_KV;
-  if (!kv) return c.json(errorRes("未绑定 ASSIST_KV，无法使用助力缓存", "no_kv"), 500);
+  const dbManager = c.get("db");
   try {
-    const raw = await kv.get(ASSIST_SNAPSHOT_KEY);
+    const raw = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_SNAPSHOT_KEY);
     if (!raw) {
       return c.json(successRes({ cached: false, accounts: [], updated_at: null, hint: "尚无缓存，请点「同步 DNSHE」" }));
     }
     const snap = JSON.parse(raw);
-    const histRaw = await kv.get(ASSIST_HISTORY_KEY);
+    const histRaw = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_HISTORY_KEY);
     return c.json(successRes({
       cached: true,
       accounts: snap.accounts || [],
@@ -3775,22 +3815,20 @@ app.get("/api/assist/status", async (c) => {
     }));
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "读取缓存失败";
-    return c.json(errorRes(message, "kv_error"), 500);
+    return c.json(errorRes(message, "db_error"), 500);
   }
 });
 
-/** POST /api/assist/sync —— 从 DNSHE 权威拉全量覆盖快照 */
+/** POST /api/assist/sync —— 从 DNSHE 权威拉全量覆盖快照（写入 D1，零 KV 写入） */
 app.post("/api/assist/sync", async (c) => {
   const dbManager = c.get("db");
-  const kv = c.env.ASSIST_KV;
-  if (!kv) return c.json(errorRes("未绑定 ASSIST_KV，无法使用助力缓存", "no_kv"), 500);
   try {
     const snap = await fetchAssistSnapshot(dbManager);
     const failed = snap.accounts.filter((a) => a.error);
 
     // 有账号失败时合并旧快照，避免把好数据一起覆盖掉
     if (failed.length > 0) {
-      const oldRaw = await kv.get(ASSIST_SNAPSHOT_KEY);
+      const oldRaw = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_SNAPSHOT_KEY);
       if (oldRaw) {
         const old = JSON.parse(oldRaw);
         snap.accounts = snap.accounts.map((a) => {
@@ -3801,7 +3839,7 @@ app.post("/api/assist/sync", async (c) => {
       }
     }
 
-    await kv.put(ASSIST_SNAPSHOT_KEY, JSON.stringify(snap));
+    await writeAssistBlob(dbManager, ASSIST_SNAPSHOT_KEY, JSON.stringify(snap));
     await dbManager.writeLog(
       failed.length > 0 ? "warning" : "success",
       "sync",
@@ -3828,7 +3866,6 @@ app.post("/api/assist/create", async (c) => {
   if (!Number.isFinite(accountId) || !Number.isFinite(subdomainId)) {
     return c.json(errorRes("缺少 account_id 或 subdomain_id 参数", "bad_request"), 400);
   }
-  const kv = c.env.ASSIST_KV;
   try {
     const { client, alias } = await dnsheClientFor(dbManager, accountId);
     const res = await client.createUpgradeCode(subdomainId);
@@ -3837,23 +3874,28 @@ app.post("/api/assist/create", async (c) => {
     }
     await dbManager.writeLog("success", "operation", `账号 [${alias}] 为子域名 ${subdomainId} 生成了助力码`);
 
-    // 生成后立刻重拉这一个账号（2~3 个请求，秒级）并合并回 KV 快照 ——
-    // 旧版让前端做全量慢同步，6 个账号要 20 多秒，卡片上的助力码迟迟不出现。
+    // 生成后立刻重拉这一个账号（2~3 个请求，秒级）并合并回 D1 快照（零 KV 写入）
     let assistCode = "";
-    if (kv) {
-      try {
-        const acc = (await dbManager.getAccounts()).find((a) => a.id === accountId);
-        if (acc) {
-          const fresh = await buildAccountSnapshot(acc, client);
-          await mergeAccountSnapshotIntoKV(kv, ASSIST_SNAPSHOT_KEY, fresh);
-          const full = ((fresh.domains as Array<Record<string, unknown>>) || []).find(
-            (d) => Number(d.id) === subdomainId
-          );
-          assistCode = full ? String(full.assist_code || "") : "";
-        }
-      } catch (e) {
-        console.error("生成助力码后合并快照失败:", e);
+    try {
+      const acc = (await dbManager.getAccounts()).find((a) => a.id === accountId);
+      if (acc) {
+        const fresh = await buildAccountSnapshot(acc, client);
+        const rawOld = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_SNAPSHOT_KEY);
+        const snap = rawOld ? JSON.parse(rawOld) : { accounts: [], updated_at: "" };
+        const list = (snap.accounts || []) as Array<Record<string, unknown>>;
+        const idx = list.findIndex((a) => Number(a.account_id) === Number(fresh.account_id));
+        if (idx >= 0) list[idx] = fresh;
+        else list.push(fresh);
+        snap.accounts = list;
+        snap.updated_at = new Date().toISOString();
+        await writeAssistBlob(dbManager, ASSIST_SNAPSHOT_KEY, JSON.stringify(snap));
+        const full = ((fresh.domains as Array<Record<string, unknown>>) || []).find(
+          (d) => Number(d.id) === subdomainId
+        );
+        assistCode = full ? String(full.assist_code || "") : "";
       }
+    } catch (e) {
+      console.error("生成助力码后合并快照失败:", e);
     }
     return c.json(successRes({
       message: res.message || "助力码生成成功",
@@ -3876,7 +3918,6 @@ app.post("/api/assist/create", async (c) => {
  */
 app.post("/api/assist/assist", async (c) => {
   const dbManager = c.get("db");
-  const kv = c.env.ASSIST_KV;
   let body: Record<string, unknown>;
   try {
     body = await c.req.json();
@@ -3970,10 +4011,10 @@ app.post("/api/assist/assist", async (c) => {
     results.sort((a, b) => Number(b.ok) - Number(a.ok));
     totalSuccess = results.filter((r) => r.ok).length;
 
-    // 3. 记一条助力历史（同一助力码累计次数）
-    if (totalSuccess > 0 && kv) {
+    // 3. 记一条助力历史（写入 D1，零 KV 写入）
+    if (totalSuccess > 0) {
       try {
-        const raw = await kv.get(ASSIST_HISTORY_KEY);
+        const raw = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_HISTORY_KEY);
         const history: Array<Record<string, unknown>> = raw ? JSON.parse(raw) : [];
         const prev = history.filter((h) => String(h.assist_code || "").toUpperCase() === assistCode);
         const kept = history.filter((h) => String(h.assist_code || "").toUpperCase() !== assistCode);
@@ -3983,7 +4024,7 @@ app.post("/api/assist/assist", async (c) => {
           count: prev.reduce((s, h) => s + Number(h.count || 0), 0) + totalSuccess,
           accounts: results.filter((r) => r.ok).map((r) => r.name),
         });
-        await kv.put(ASSIST_HISTORY_KEY, JSON.stringify(kept.slice(-200)));
+        await writeAssistBlob(dbManager, ASSIST_HISTORY_KEY, JSON.stringify(kept.slice(-200)));
       } catch (e) {
         console.error("写入助力历史失败:", e);
       }
@@ -4003,10 +4044,7 @@ app.post("/api/assist/assist", async (c) => {
 });
 
 /**
- * POST /api/assist/cancel —— 撤销助力码（官方 V2 `gifts/cancel`）
- *
- * 官方语义：`gift_id` 必须指向**由该账号发起、仍处于 pending** 的助力，撤销后该 pending
- * 转移即失效。已被接受的助力不能撤销（域名已过户）。所以前端只对 pending 状态的码露出按钮。
+ * POST /api/assist/cancel —— 撤销助力申请（permanent_upgrade/cancel）
  */
 app.post("/api/assist/cancel", async (c) => {
   const dbManager = c.get("db");
@@ -4023,7 +4061,7 @@ app.post("/api/assist/cancel", async (c) => {
   }
   try {
     const { client, alias } = await dnsheClientFor(dbManager, accountId);
-    const res = await client.cancelGift(giftId);
+    const res = await client.cancelUpgradeRequest(giftId);
     if (!res.success) {
       // 官方对"非 pending / 非本人发起"会拒绝；把上游原文带回去，别吞成一句失败
       return c.json(errorRes(res.message || "撤销助力码失败", "upstream_error"), 502);
@@ -4033,6 +4071,394 @@ app.post("/api/assist/cancel", async (c) => {
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "撤销助力码失败";
     return c.json(errorRes(message, "upstream_error"), 502);
+  }
+});
+
+// ─────────────────────────── 2.45 域名转赠（Domain Gifts）───────────────────────────
+
+/** 提取上游 gifts/initiate / accept 返回中的常用字段（兼容 data 包装与平铺格式） */
+function pickGiftPayload(res: Record<string, unknown>) {
+  const data = (res.data && typeof res.data === "object" ? res.data : res) as Record<string, unknown>;
+  const giftIdRaw = data.gift_id ?? res.gift_id ?? data.id;
+  const subIdRaw = data.subdomain_id ?? res.subdomain_id;
+  return {
+    gift_id: giftIdRaw !== undefined && giftIdRaw !== null && Number.isFinite(Number(giftIdRaw)) ? Number(giftIdRaw) : null,
+    subdomain_id: subIdRaw !== undefined && subIdRaw !== null && Number.isFinite(Number(subIdRaw)) ? Number(subIdRaw) : null,
+    full_domain: String(data.full_domain ?? res.full_domain ?? "").trim(),
+    code: String(data.code ?? res.code ?? "").trim(),
+    expires_at: String(data.expires_at ?? res.expires_at ?? "").trim(),
+  };
+}
+
+/** GET /api/gifts —— 列出指定或全部 DNSHE 账号的域名转赠记录 */
+app.get("/api/gifts", async (c) => {
+  const dbManager = c.get("db");
+  const accountIdParam = c.req.query("account_id");
+  const allAccounts = (await dbManager.getAccounts()).filter((a) => a.provider !== "cloudflare");
+  const targetAccounts = accountIdParam && accountIdParam !== "all"
+    ? allAccounts.filter((a) => String(a.id) === String(accountIdParam))
+    : allAccounts;
+
+  if (accountIdParam && accountIdParam !== "all" && targetAccounts.length === 0) {
+    return c.json(errorRes("未找到对应的 DNSHE 账号", "not_found"), 404);
+  }
+
+  const groups = await Promise.all(
+    targetAccounts.map(async (acc, i) => {
+      if (i > 0) await new Promise((r) => setTimeout(r, i * 120));
+      try {
+        const { client } = await dnsheClientFor(dbManager, acc.id);
+        const res = await client.listGifts();
+        const gifts = Array.isArray(res.gifts) ? res.gifts : [];
+        return {
+          account_id: acc.id,
+          alias: acc.alias,
+          count: res.count ?? gifts.length,
+          gifts,
+        };
+      } catch (e: unknown) {
+        return {
+          account_id: acc.id,
+          alias: acc.alias,
+          count: 0,
+          gifts: [],
+          error: e instanceof Error ? e.message : "读取转赠记录失败",
+        };
+      }
+    })
+  );
+
+  return c.json(successRes({ accounts: groups }));
+});
+
+/** POST /api/domains/:id/gift-initiate —— 为自有域名生成转赠接收码 */
+app.post("/api/domains/:id/gift-initiate", async (c) => {
+  const dbManager = c.get("db");
+  const domainId = parseInt(c.req.param("id"), 10);
+  if (!Number.isInteger(domainId) || domainId <= 0) {
+    return c.json(errorRes("无效的域名 ID", "bad_request"), 400);
+  }
+  const domainInfo = await dbManager.getDomainById(domainId);
+  if (!domainInfo) {
+    return c.json(errorRes("未找到域名记录", "not_found"), 404);
+  }
+  try {
+    const { client, alias } = await dbManager.getClientForAccount(domainInfo.account_id);
+    if (!(client instanceof DNSHEClient)) {
+      return c.json(errorRes("仅 DNSHE 账号域名支持发起转赠", "not_supported"), 400);
+    }
+    const res = await client.initiateGift(domainId);
+    const payload = pickGiftPayload(res as unknown as Record<string, unknown>);
+    if (!payload.code) {
+      return c.json(errorRes(res.message || "上游未返回转赠接收码", "upstream_error"), 502);
+    }
+    await dbManager.writeLog(
+      "success",
+      "operation",
+      `账号 [${alias}] 为域名 [${payload.full_domain || domainInfo.full_domain}] 生成了转赠接收码 (gift_id: ${payload.gift_id ?? "未知"})`
+    );
+    return c.json(successRes({
+      message: res.message || "转赠接收码已生成",
+      gift_id: payload.gift_id,
+      subdomain_id: payload.subdomain_id ?? domainId,
+      full_domain: payload.full_domain || domainInfo.full_domain,
+      code: payload.code,
+      expires_at: payload.expires_at,
+      account_id: domainInfo.account_id,
+      account_alias: alias,
+    }));
+  } catch (e: unknown) {
+    if (e instanceof DNSHEApiError) {
+      const translated = translateUpstreamError(e.message, e.code);
+      const failure = accountBindingFailure(e);
+      await dbManager.writeLog("warning", "operation", `生成转赠码失败 [${domainInfo.full_domain}]：${translated.message}`, e.diagnostic);
+      return c.json({ ...errorRes(translated.message, translated.errorCode), ...(e.diagnostic ? { upstream: e.diagnostic } : {}) }, failure.status);
+    }
+    return c.json(errorRes(e instanceof Error ? e.message : "生成转赠接收码失败", "upstream_error"), 502);
+  }
+});
+
+/** POST /api/domains/:id/gift-transfer —— 一键站内转赠（源号生成码 → 目标号接收） */
+app.post("/api/domains/:id/gift-transfer", async (c) => {
+  const dbManager = c.get("db");
+  const domainId = parseInt(c.req.param("id"), 10);
+  if (!Number.isInteger(domainId) || domainId <= 0) {
+    return c.json(errorRes("无效的域名 ID", "bad_request"), 400);
+  }
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json(errorRes("请求体不是合法 JSON", "bad_request"), 400);
+  }
+  const targetAccountId = parseInt(String(body.target_account_id ?? ""), 10);
+  if (!Number.isInteger(targetAccountId) || targetAccountId <= 0) {
+    return c.json(errorRes("请选择接收转赠的目标 DNSHE 账号", "bad_request"), 400);
+  }
+
+  const domainInfo = await dbManager.getDomainById(domainId);
+  if (!domainInfo) {
+    return c.json(errorRes("未找到源域名记录", "not_found"), 404);
+  }
+  if (targetAccountId === domainInfo.account_id) {
+    return c.json(errorRes("不能将域名转赠给当前所在账号，请选择其他 DNSHE 账号", "bad_request"), 400);
+  }
+
+  let sourceClient: DNSHEClient;
+  let sourceAlias: string;
+  let targetClient: DNSHEClient;
+  let targetAlias: string;
+  try {
+    const src = await dbManager.getClientForAccount(domainInfo.account_id);
+    if (!(src.client instanceof DNSHEClient)) {
+      return c.json(errorRes("仅 DNSHE 账号域名支持发起转赠", "not_supported"), 400);
+    }
+    sourceClient = src.client;
+    sourceAlias = src.alias;
+
+    const dst = await dbManager.getClientForAccount(targetAccountId);
+    if (!(dst.client instanceof DNSHEClient)) {
+      return c.json(errorRes("接收转赠的目标必须是 DNSHE 账号", "not_supported"), 400);
+    }
+    targetClient = dst.client;
+    targetAlias = dst.alias;
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "读取源或目标账号失败", "bad_request"), 400);
+  }
+
+  // 1. 接收前先校验目标账号实时配额，用尽时不发起第一步生成码，避免产生无用 pending 转赠单
+  try {
+    const quotaRes = await targetClient.getQuota(8000);
+    const quota = quotaRes.quota;
+    const amount = (value: unknown) => (typeof value === "number" || (typeof value === "string" && value.trim()))
+      && Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) : null;
+    const used = amount(quota?.used);
+    const total = amount(quota?.total);
+    const available = amount(quota?.available) ?? (used !== null && total !== null ? Math.max(0, total - used) : null);
+    if (!quotaRes.success || available === null) {
+      await dbManager.saveAccountQuota(targetAccountId, targetAlias, { error: "配额响应不完整" });
+      return c.json(errorRes("暂时无法确认目标账号配额，请刷新配额后重试，或先单独生成接收码", "quota_unavailable"), 502);
+    }
+    await dbManager.saveAccountQuota(targetAccountId, targetAlias, { ...quota });
+    if (available <= 0) {
+      return c.json(errorRes(`目标账号 [${targetAlias}] 配额已用尽，无法接收转赠域名`, "quota_exceeded"), 400);
+    }
+  } catch (e: unknown) {
+    if (e instanceof DNSHEApiError) {
+      const failure = accountBindingFailure(e);
+      return c.json({ ...errorRes(`核实目标账号配额失败：${translateUpstreamError(e.message, e.code).message}`, e.code), ...(e.diagnostic ? { upstream: e.diagnostic } : {}) }, failure.status);
+    }
+    return c.json(errorRes("核实目标账号配额失败，请稍后重试", "quota_unavailable"), 502);
+  }
+
+  // 2. 第一步：源账号生成接收码
+  let giftPayload: ReturnType<typeof pickGiftPayload>;
+  try {
+    const initRes = await sourceClient.initiateGift(domainId);
+    giftPayload = pickGiftPayload(initRes as unknown as Record<string, unknown>);
+    if (!giftPayload.code) {
+      return c.json(errorRes(initRes.message || "生成转赠接收码失败", "upstream_error"), 502);
+    }
+  } catch (e: unknown) {
+    if (e instanceof DNSHEApiError) {
+      const translated = translateUpstreamError(e.message, e.code);
+      const failure = accountBindingFailure(e);
+      await dbManager.writeLog("warning", "operation", `一键转赠生成码失败 [${domainInfo.full_domain}]：${translated.message}`, e.diagnostic);
+      return c.json({ ...errorRes(translated.message, translated.errorCode), ...(e.diagnostic ? { upstream: e.diagnostic } : {}) }, failure.status);
+    }
+    return c.json(errorRes(e instanceof Error ? e.message : "生成转赠接收码失败", "upstream_error"), 502);
+  }
+
+  const fullDomain = giftPayload.full_domain || domainInfo.full_domain;
+
+  // 3. 第二步：目标账号接收转赠（若失败，必须保留并返回第一步的 code 和 gift_id！）
+  try {
+    const acceptRes = await targetClient.acceptGift(giftPayload.code);
+    const accepted = pickGiftPayload(acceptRes as unknown as Record<string, unknown>);
+    const targetSubId = accepted.subdomain_id ?? domainId;
+
+    if (targetSubId !== domainId) {
+      await dbManager.deleteDomainFromCache(domainId);
+    }
+    let cacheSync: "synced" | "pending" = "pending";
+    try {
+      cacheSync = await cacheNewlyRegisteredDomain(dbManager, targetClient, targetAccountId, targetSubId, fullDomain);
+    } catch (e) {
+      console.error("站内转赠后同步目标域名缓存失败:", e);
+    }
+    if (cacheSync === "pending") {
+      await dbManager.upsertDomain(targetAccountId, {
+        id: targetSubId,
+        subdomain: domainInfo.subdomain,
+        rootdomain: domainInfo.rootdomain,
+        full_domain: fullDomain,
+        status: domainInfo.status,
+        created_at: domainInfo.created_at,
+        expires_at: domainInfo.expires_at,
+        has_dns: domainInfo.has_dns,
+        dns_provider: domainInfo.dns_provider ?? undefined,
+        provider_account_id: domainInfo.provider_account_id,
+        remote_id: domainInfo.remote_id,
+      });
+      c.executionCtx.waitUntil(
+        cacheNewlyRegisteredDomain(dbManager, targetClient, targetAccountId, targetSubId, fullDomain)
+          .catch((err) => console.error("后台重试转赠缓存同步失败:", err))
+      );
+    }
+
+    await Promise.allSettled([
+      dbManager.refreshAccountQuotaCache(domainInfo.account_id, sourceAlias),
+      dbManager.refreshAccountQuotaCache(targetAccountId, targetAlias),
+    ]);
+
+    await dbManager.writeLog(
+      "success",
+      "operation",
+      `站内一键转赠完成：[${fullDomain}] 已从 [${sourceAlias}] 过户到 [${targetAlias}]`
+    );
+
+    return c.json(successRes({
+      message: `域名 [${fullDomain}] 已成功转赠至 [${targetAlias}]`,
+      transfer_completed: true,
+      gift_id: accepted.gift_id ?? giftPayload.gift_id,
+      code: giftPayload.code,
+      full_domain: fullDomain,
+      subdomain_id: targetSubId,
+      from_account_id: domainInfo.account_id,
+      from_alias: sourceAlias,
+      to_account_id: targetAccountId,
+      to_alias: targetAlias,
+      cache_sync: cacheSync,
+    }));
+  } catch (e: unknown) {
+    const rawMsg = e instanceof DNSHEApiError ? translateUpstreamError(e.message, e.code).message : (e instanceof Error ? e.message : "接收转赠失败");
+    await dbManager.writeLog(
+      "warning",
+      "operation",
+      `站内转赠半完成 [${fullDomain}]：源账号 [${sourceAlias}] 已生成接收码，但目标账号 [${targetAlias}] 接收失败：${rawMsg}`
+    );
+    const statusCode = e instanceof DNSHEApiError ? accountBindingFailure(e).status : 502;
+    return c.json({
+      ...errorRes(`接收码已生成，但目标账号 [${targetAlias}] 接收失败：${rawMsg}`, "gift_accept_failed"),
+      partial_created: true,
+      gift_id: giftPayload.gift_id,
+      code: giftPayload.code,
+      full_domain: fullDomain,
+      expires_at: giftPayload.expires_at,
+      from_account_id: domainInfo.account_id,
+      from_alias: sourceAlias,
+      to_account_id: targetAccountId,
+      to_alias: targetAlias,
+    }, statusCode);
+  }
+});
+
+/** POST /api/gifts/accept —— 使用接收码认领转赠域名到指定账号 */
+app.post("/api/gifts/accept", async (c) => {
+  const dbManager = c.get("db");
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json(errorRes("请求体不是合法 JSON", "bad_request"), 400);
+  }
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const code = String(body.code || "").trim().toUpperCase();
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    return c.json(errorRes("请选择要接收域名的 DNSHE 账号", "bad_request"), 400);
+  }
+  if (!/^[A-Z0-9_-]{6,48}$/.test(code)) {
+    return c.json(errorRes("转赠接收码格式不正确", "bad_request"), 400);
+  }
+
+  try {
+    const { client, alias } = await dnsheClientFor(dbManager, accountId);
+    const res = await client.acceptGift(code);
+    const accepted = pickGiftPayload(res as unknown as Record<string, unknown>);
+    const fullDomain = accepted.full_domain;
+
+    // 若该域名原本也在本面板其他 DNSHE 账号缓存里，顺便清理旧归属记录并刷新源号配额
+    if (fullDomain) {
+      const existing = await dbManager.getDomains(fullDomain, "", undefined, "dnshe");
+      const oldRows = existing.filter(
+        (d) => d.full_domain.toLowerCase() === fullDomain.toLowerCase()
+          && d.account_id !== accountId
+      );
+      for (const old of oldRows) {
+        await dbManager.deleteDomainFromCache(old.id);
+        await dbManager.refreshAccountQuotaCache(old.account_id, old.account_alias || String(old.account_id)).catch(() => undefined);
+      }
+    }
+
+    let cacheSync: "synced" | "pending" = "pending";
+    if (fullDomain || accepted.subdomain_id !== null) {
+      try {
+        cacheSync = await cacheNewlyRegisteredDomain(dbManager, client, accountId, accepted.subdomain_id ?? undefined, fullDomain);
+      } catch (e) {
+        console.error("接收转赠后缓存新域名失败:", e);
+      }
+      if (cacheSync === "pending") {
+        c.executionCtx.waitUntil(
+          cacheNewlyRegisteredDomain(dbManager, client, accountId, accepted.subdomain_id ?? undefined, fullDomain)
+            .catch((err) => console.error("后台重试接收转赠缓存同步失败:", err))
+        );
+      }
+    }
+
+    await dbManager.refreshAccountQuotaCache(accountId, alias).catch(() => undefined);
+    await dbManager.writeLog("success", "operation", `账号 [${alias}] 接收了转赠域名 [${fullDomain || code}]`);
+
+    return c.json(successRes({
+      message: res.message || `已成功接收域名 ${fullDomain || ""}`.trim(),
+      gift_id: accepted.gift_id,
+      subdomain_id: accepted.subdomain_id,
+      full_domain: fullDomain,
+      account_id: accountId,
+      account_alias: alias,
+      cache_sync: cacheSync,
+    }));
+  } catch (e: unknown) {
+    if (e instanceof DNSHEApiError) {
+      const translated = translateUpstreamError(e.message, e.code);
+      const failure = accountBindingFailure(e);
+      await dbManager.writeLog("warning", "operation", `接收转赠失败：${translated.message}`, e.diagnostic);
+      return c.json({ ...errorRes(translated.message, translated.errorCode), ...(e.diagnostic ? { upstream: e.diagnostic } : {}) }, failure.status);
+    }
+    return c.json(errorRes(e instanceof Error ? e.message : "接收转赠失败", "upstream_error"), 502);
+  }
+});
+
+/** POST /api/gifts/cancel —— 撤销本人发起且仍处于 pending 状态的域名转赠 */
+app.post("/api/gifts/cancel", async (c) => {
+  const dbManager = c.get("db");
+  let body: Record<string, unknown>;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json(errorRes("请求体不是合法 JSON", "bad_request"), 400);
+  }
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const giftId = parseInt(String(body.gift_id ?? ""), 10);
+  if (!Number.isInteger(accountId) || accountId <= 0 || !Number.isInteger(giftId) || giftId <= 0) {
+    return c.json(errorRes("缺少有效的 account_id 或 gift_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias } = await dnsheClientFor(dbManager, accountId);
+    const res = await client.cancelGift(giftId);
+    const info = pickGiftPayload(res as unknown as Record<string, unknown>);
+    await dbManager.writeLog("success", "operation", `账号 [${alias}] 撤销了域名转赠 #${giftId}${info.full_domain ? ` (${info.full_domain})` : ""}`);
+    return c.json(successRes({
+      message: res.message || "转赠已撤销",
+      gift_id: info.gift_id ?? giftId,
+      full_domain: info.full_domain,
+    }));
+  } catch (e: unknown) {
+    if (e instanceof DNSHEApiError) {
+      const translated = translateUpstreamError(e.message, e.code);
+      const failure = accountBindingFailure(e);
+      return c.json({ ...errorRes(translated.message, translated.errorCode), ...(e.diagnostic ? { upstream: e.diagnostic } : {}) }, failure.status);
+    }
+    return c.json(errorRes(e instanceof Error ? e.message : "撤销转赠失败", "upstream_error"), 502);
   }
 });
 
@@ -4394,17 +4820,54 @@ app.get("/api/domains/:id/propagation", async (c) => {
  */
 app.get("/api/cf/quota", async (c) => {
   const dbManager = c.get("db");
-  // Worker 用KV，自建版用已有数据库cache；两者都支持90秒快照与后台刷新。
-  // 强刷合并同实例进行中的采集，读取失败保留旧值且逐字段注明旧采集时间。
+  // 统一写入 D1 cache 表（零 KV 写入！）；首次 D1 为空时自动只读回迁一次旧 ASSIST_KV 数据。
   const CACHE_KEY = "cfquota:v1";
+  const ACC_CACHE_PREFIX = "cfquota:acc:";
   const FRESH_MS = 90_000;
-  const kv = c.env.ASSIST_KV;
+  const legacyKv = c.env.ASSIST_KV;
 
-  const readCache = () => kv ? kv.get(CACHE_KEY, "text") : dbManager.getCache(CACHE_KEY);
-  const writeCache = (value: string) => kv
-    ? kv.put(CACHE_KEY, value)
-    : dbManager.setCache(CACHE_KEY, value, 86_400);
+  const readCache = async () => {
+    const fromD1 = await dbManager.getCache(CACHE_KEY);
+    if (fromD1 !== null) return fromD1;
+    if (!legacyKv) return null;
+    try {
+      const fromKv = await legacyKv.get(CACHE_KEY, "text");
+      if (fromKv) await dbManager.setCache(CACHE_KEY, fromKv, 86_400).catch(() => undefined);
+      return fromKv;
+    } catch {
+      return null;
+    }
+  };
+  const writeCache = (value: string) => dbManager.setCache(CACHE_KEY, value, 86_400);
   const force = c.req.query("force") === "1";
+
+  // 叠加按账号独立存储的最新条目，消除并发分批刷新同时回写 cfquota:v1 时的丢失更新竞态
+  const overlayPerAccountCache = async (snapshot?: CfUsageSnapshot): Promise<CfUsageSnapshot | undefined> => {
+    if (!snapshot || snapshot.payload.accounts.length === 0) return snapshot;
+    const keys = snapshot.payload.accounts.map((a) => `${ACC_CACHE_PREFIX}${a.account_id}`);
+    const entries = await dbManager.getCacheMany(keys).catch(() => new Map<string, string>());
+    if (entries.size === 0) return snapshot;
+    let newestAt = snapshot.at;
+    const accounts = snapshot.payload.accounts.map((acc) => {
+      const raw = entries.get(`${ACC_CACHE_PREFIX}${acc.account_id}`);
+      if (!raw) return acc;
+      try {
+        const parsed = JSON.parse(raw) as { at?: number; account?: CfUsagePayload["accounts"][number] };
+        if (parsed?.account && typeof parsed.at === "number" && parsed.at > snapshot.at) {
+          if (parsed.at > newestAt) newestAt = parsed.at;
+          return parsed.account;
+        }
+      } catch {
+        // ignore corrupt per-account cache entry
+      }
+      return acc;
+    });
+    if (newestAt === snapshot.at) return snapshot;
+    return {
+      at: newestAt,
+      payload: { ...snapshot.payload, accounts, generated_at: new Date(newestAt).toISOString() },
+    };
+  };
 
   // 旧快照可能在新增 cf_account_id 字段前生成；用本地绑定记录补齐真实 account tag，
   // 让 Pages／R2／KV 的就近管理入口无需先强刷一次上游。只接受内部的 `cf:<32 hex>` 标记，
@@ -4428,23 +4891,127 @@ app.get("/api/cf/quota", async (c) => {
       },
     };
   };
-  const cached = await hydrateCachedAccountIds(parseCfUsageSnapshot(await readCache().catch(() => null)));
+  const cached = await overlayPerAccountCache(await hydrateCachedAccountIds(parseCfUsageSnapshot(await readCache().catch(() => null))));
+  const rawAccountIds = String(c.req.query("account_ids") || "").trim();
+  const requestedIds = rawAccountIds
+    ? rawAccountIds.split(",").map((s) => parseInt(s.trim(), 10)).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+  const batchMode = c.req.query("batch") === "1" || requestedIds.length > 0;
+  const batchSize = Math.min(Math.max(parseInt(String(c.req.query("batch_size") || "4"), 10) || 4, 1), 6);
+
+  const findBudgetTruncatedIds = (payload: CfUsagePayload): number[] =>
+    payload.accounts
+      .filter(
+        (account) =>
+          account.error?.includes(CF_READ_BUDGET_EXHAUSTED) ||
+          [...Object.values(account.traffic.issues ?? {}), ...Object.values(account.inventory_issues ?? {})].some(
+            (issue) => issue?.message.includes(CF_READ_BUDGET_EXHAUSTED)
+          )
+      )
+      .map((a) => a.account_id);
+
   const refresh = () => refreshCfUsageOnce(c.env.DB, async () => {
-    const fresh = retainCfUsageOnFailure(await collectAll(c, dbManager, cached?.payload), cached?.payload);
+    const fresh = retainCfUsageOnFailure(
+      await collectAll(c, dbManager, cached?.payload, batchMode ? { targetAccountIds: requestedIds, batchSize } : undefined),
+      cached?.payload
+    );
     await writeCache(JSON.stringify({ at: Date.now(), payload: fresh })).catch(() => {});
     return fresh;
   });
+
   try {
-    if (cached && !force) {
+    if (cached && !force && !batchMode) {
       const age = Math.max(0, Date.now() - cached.at);
-      if (age < FRESH_MS) return c.json({ success: true, ...cached.payload, cached: true, age_ms: age });
+      const pendingIds = findBudgetTruncatedIds(cached.payload);
+      if (age < FRESH_MS) {
+        return c.json({ success: true, ...cached.payload, cached: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
+      }
+      // 超过 3 个 CF 账号时，不要在单次后台 waitUntil 里全量强跑（必然撞 40 次预算并把后几号标成“查询不可用”），
+      // 改由前端按 batch=1&batch_size=3 并发分散刷新；≤3 个账号保持后台自动刷新兼容既有行为。
+      if (cached.payload.accounts.length > 3) {
+        const allIds = cached.payload.accounts.map((a) => a.account_id);
+        return c.json({
+          success: true,
+          ...cached.payload,
+          cached: true,
+          stale: true,
+          stale_refresh_needed: true,
+          age_ms: age,
+          pending_account_ids: pendingIds.length > 0 ? pendingIds : allIds,
+          done: false,
+        });
+      }
       c.executionCtx.waitUntil(refresh().catch(() => {}));
-      return c.json({ success: true, ...cached.payload, cached: true, stale: true, age_ms: age });
+      return c.json({ success: true, ...cached.payload, cached: true, stale: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
     }
+
+    if (batchMode) {
+      const allCf = (await dbManager.getAccounts()).filter((a) => a.provider === "cloudflare");
+      const allIds = allCf.map((a) => a.id);
+      const selectedIds = requestedIds.length > 0
+        ? requestedIds.filter((id) => allIds.includes(id)).slice(0, batchSize)
+        : allIds.slice(0, batchSize);
+      const partial = await collectAll(c, dbManager, cached?.payload, { targetAccountIds: selectedIds, batchSize });
+      const nowMs = Date.now();
+      const selectedSet = new Set(selectedIds);
+      // 1) 先基于本批结果做失败保底，并将本批各账号独立落盘到 cfquota:acc:<id>（彼此完全独立，零写冲突）
+      const selectedRetained = retainCfUsageOnFailure(partial, cached?.payload);
+      await Promise.all(
+        selectedRetained.accounts
+          .filter((acc) => selectedSet.has(acc.account_id))
+          .map((acc) =>
+            dbManager.setCache(`${ACC_CACHE_PREFIX}${acc.account_id}`, JSON.stringify({ at: nowMs, account: acc }), 86_400).catch(() => {})
+          )
+      );
+      // 2) 回读最新快照 + 所有账号独立缓存条目，合并其它并发批次刚落盘的新结果，再更新聚合快照 cfquota:v1
+      const latestCached = await overlayPerAccountCache(
+        await hydrateCachedAccountIds(parseCfUsageSnapshot(await readCache().catch(() => null)))
+      );
+      const allPerAcc = await dbManager
+        .getCacheMany(allIds.map((id) => `${ACC_CACHE_PREFIX}${id}`))
+        .catch(() => new Map<string, string>());
+      const basePayload = latestCached?.payload ?? cached?.payload;
+      const mergedAccounts = selectedRetained.accounts.map((acc) => {
+        if (selectedSet.has(acc.account_id)) return acc;
+        const rawEntry = allPerAcc.get(`${ACC_CACHE_PREFIX}${acc.account_id}`);
+        if (rawEntry) {
+          try {
+            const parsed = JSON.parse(rawEntry) as { at?: number; account?: CfUsagePayload["accounts"][number] };
+            if (parsed?.account && (!latestCached || (parsed.at ?? 0) >= latestCached.at)) {
+              return parsed.account;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return basePayload?.accounts.find((x) => x.account_id === acc.account_id) || acc;
+      });
+      const merged: CfUsagePayload = {
+        ...selectedRetained,
+        accounts: mergedAccounts,
+        generated_at: new Date(nowMs).toISOString(),
+      };
+      await writeCache(JSON.stringify({ at: nowMs, payload: merged })).catch(() => {});
+
+      const doneSet = new Set(selectedIds);
+      const remaining = requestedIds.length > 0
+        ? requestedIds.filter((id) => !doneSet.has(id) && allIds.includes(id))
+        : allIds.filter((id) => !doneSet.has(id));
+      return c.json({
+        success: true,
+        ...merged,
+        refreshed_account_ids: selectedIds,
+        pending_account_ids: remaining,
+        done: remaining.length === 0,
+      });
+    }
+
     const work = refresh();
     // 冷读/强刷也保住同一任务，客户端断连不应把共享采集留成悬挂Promise。
     c.executionCtx.waitUntil(work.catch(() => {}));
-    return c.json({ success: true, ...await work });
+    const result = await work;
+    const pendingIds = findBudgetTruncatedIds(result);
+    return c.json({ success: true, ...result, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "读取 CF 额度失败";
     if (cached) return c.json({ success: true, ...cached.payload, cached: true, stale: true, age_ms: Math.max(0, Date.now() - cached.at), refresh_error: message });
@@ -4453,7 +5020,7 @@ app.get("/api/cf/quota", async (c) => {
 });
 
 /**
- * 采集全部 CF 账号的用量（/api/cf/quota 的实体，抽出来给缓存复用）。
+ * 采集全部或指定批次 CF 账号的用量（/api/cf/quota 的实体，抽出来给缓存复用）。
  * `dbManager` 用结构化类型描述"够用的那部分"，避免引入具体类。
  */
 async function collectAll(
@@ -4462,33 +5029,72 @@ async function collectAll(
     getAccounts: () => Promise<Array<{ id: number; alias: string; provider: string; api_key?: string }>>;
     getClientForAccount: (id: number) => Promise<{ client: unknown }>;
   },
-  previous?: CfUsagePayload
+  previous?: CfUsagePayload,
+  batchOpts?: { targetAccountIds?: number[]; batchSize?: number }
 ): Promise<{ accounts: Array<Awaited<ReturnType<typeof collectAccountUsage>>>; limits: typeof CF_FREE_LIMITS; generated_at: string }> {
   const accounts = (await dbManager.getAccounts()).filter(
     (a: { provider: string }) => a.provider === "cloudflare"
   );
+  const previousById = new Map((previous?.accounts ?? []).map((a) => [a.account_id, a]));
   const out: Array<Awaited<ReturnType<typeof collectAccountUsage>>> = new Array(accounts.length);
   const run = createUsageLimiter(6);
   // 免费Worker最多50次外部子请求；保留10次余量，分页也在真实fetch处扣预算。
   // 背景任务最多续30秒，给缓存写入/收尾留5秒；到期后排队读取不再发网络。
   const readBudget = { remaining: 40, deadline: Date.now() + 25_000 };
+  const targetSet = batchOpts?.targetAccountIds && batchOpts.targetAccountIds.length > 0
+    ? new Set(batchOpts.targetAccountIds)
+    : null;
+
   const retryFirst = new Set((previous?.accounts ?? []).filter((account) =>
     account.error?.includes(CF_READ_BUDGET_EXHAUSTED) || [...Object.values(account.traffic.issues ?? {}), ...Object.values(account.inventory_issues ?? {})]
       .some((issue) => issue?.message.includes(CF_READ_BUDGET_EXHAUSTED))
   ).map((account) => account.account_id));
+
+  // 非目标批次的账号直接沿用旧缓存，保证响应里的账号集合始终完整、顺序稳定。
+  const workItems: Array<{ account: (typeof accounts)[number]; index: number }> = [];
+  accounts.forEach((account, index) => {
+    if (targetSet && !targetSet.has(account.id)) {
+      const old = previousById.get(account.id);
+      if (old) {
+        out[index] = old;
+      } else {
+        const cfId = /^cf:([a-f\d]{32})$/i.exec(account.api_key ?? "")?.[1];
+        out[index] = {
+          account_id: account.id,
+          alias: account.alias,
+          cf_account_id: cfId,
+          cf_account_name: "",
+          counts: { zones: 0, d1_databases: 0, kv_namespaces: 0, r2_buckets: 0, worker_scripts: 0, worker_crons: 0, pages_projects: 0, tunnels: 0 },
+          storage: { d1_bytes: 0, d1_detail: [] },
+          traffic: { workers: null, d1: null, kv: null, r2_ops: null, r2_storage: null },
+          d1_names: [],
+          kv_names: [],
+          r2_names: [],
+          pages_names: [],
+        };
+      }
+      return;
+    }
+    workItems.push({ account, index });
+  });
+
   // 仅调整上次预算失败账号的采集优先级，不改变正常顺序或响应顺序。
-  const work = accounts.map((account, index) => ({ account, index }))
-    .sort((a, b) => Number(retryFirst.has(b.account.id)) - Number(retryFirst.has(a.account.id)));
+  const work = workItems.sort((a, b) => Number(retryFirst.has(b.account.id)) - Number(retryFirst.has(a.account.id)));
   let nextAccount = 0;
   const collectNext = async () => {
-    while (nextAccount < accounts.length) {
+    while (nextAccount < work.length) {
       const { index, account: acc } = work[nextAccount++];
       try {
         const { client } = await dbManager.getClientForAccount(acc.id);
         if (client instanceof CloudflareClient) {
           // 绑定时已保存真正accountTag：复用它可省去每次刷新的一次远端账号枚举。
           const cfId = /^cf:([a-f\d]{32})$/i.exec(acc.api_key ?? "")?.[1];
-          out[index] = await collectAccountUsage(client.withReadBudget(readBudget), { id: acc.id, alias: acc.alias, cf_account_id: cfId }, run);
+          out[index] = await collectAccountUsage(
+            client.withReadBudget(readBudget),
+            { id: acc.id, alias: acc.alias, cf_account_id: cfId },
+            run,
+            { combineGraphql: Boolean(batchOpts?.targetAccountIds?.length) }
+          );
         } else throw new Error("Cloudflare 账号客户端类型不匹配");
       } catch (e: unknown) {
         // 单个账号失败不影响其余。
@@ -4496,7 +5102,7 @@ async function collectAll(
           account_id: acc.id,
           alias: acc.alias,
           cf_account_name: "",
-          counts: { zones: 0, d1_databases: 0, kv_namespaces: 0, r2_buckets: 0, worker_scripts: 0, pages_projects: 0, tunnels: 0 },
+          counts: { zones: 0, d1_databases: 0, kv_namespaces: 0, r2_buckets: 0, worker_scripts: 0, worker_crons: 0, pages_projects: 0, tunnels: 0 },
           storage: { d1_bytes: 0, d1_detail: [] },
           traffic: { workers: null, d1: null, kv: null, r2_ops: null, r2_storage: null },
           d1_names: [],
@@ -4508,9 +5114,581 @@ async function collectAll(
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(2, accounts.length) }, collectNext));
+  await Promise.all(Array.from({ length: Math.min(2, work.length) }, collectNext));
   return { accounts: out, limits: CF_FREE_LIMITS, generated_at: new Date().toISOString() };
 }
+
+// ─────────────────────────── 2.9 Cloudflare 增强（Workers / Routes / GitHub / Upsert A）───────────────────────────
+
+async function cfClientFor(dbManager: DatabaseManager, accountId: number) {
+  const { client, alias, provider } = await dbManager.getClientForAccount(accountId);
+  if (provider !== "cloudflare" || !(client instanceof CloudflareClient)) {
+    throw new Error("所选账号不是有效的 Cloudflare 账号");
+  }
+  const accounts = await dbManager.getAccounts("cloudflare");
+  const row = accounts.find((a) => a.id === accountId);
+  const cachedCfId = /^cf:([a-f\d]{32})$/i.exec(row?.api_key || "")?.[1] || "";
+  return { client, alias, cachedCfId };
+}
+
+/** POST /api/cf/accounts/:id/verify —— 诊断 Cloudflare 凭据连通性、Account ID 与 Zone 数 */
+app.post("/api/cf/accounts/:id/verify", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(c.req.param("id"), 10);
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    return c.json(errorRes("无效的账号 ID", "bad_request"), 400);
+  }
+  try {
+    const { client, alias } = await cfClientFor(dbManager, accountId);
+    const info: Record<string, unknown> = { alias, auth_mode: client.authMode, valid: false };
+    try {
+      const v = await client.verifyToken();
+      info.status = v.status || "active";
+      info.valid = String(info.status).toLowerCase() === "active";
+      if (v.email) info.email = v.email;
+    } catch (e: unknown) {
+      info.error = e instanceof Error ? e.message : "凭据校验失败";
+      return c.json(successRes(info));
+    }
+    try {
+      info.accounts = await client.listAccounts();
+    } catch (e: unknown) {
+      info.accounts_error = e instanceof Error ? e.message : "读取账号列表失败";
+    }
+    try {
+      const zones = await client.listZones();
+      info.zone_count = zones.length;
+    } catch (e: unknown) {
+      info.zones_error = e instanceof Error ? e.message : "读取 Zone 列表失败";
+    }
+    return c.json(successRes(info));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "账号诊断失败", "bad_request"), 400);
+  }
+});
+
+/** GET /api/cf/workers —— 列出 Workers 脚本与 workers.dev 子域（支持 account_id=all 按账号分组） */
+app.get("/api/cf/workers", async (c) => {
+  const dbManager = c.get("db");
+  const rawAcct = String(c.req.query("account_id") || "all").trim();
+  const explicitCfId = String(c.req.query("cf_account_id") || "").trim();
+
+  if (rawAcct === "all") {
+    const cfAccounts = await dbManager.getAccounts("cloudflare");
+    const groups = await Promise.all(
+      cfAccounts.map(async (acc) => {
+        try {
+          const { client, cachedCfId } = await cfClientFor(dbManager, acc.id);
+          const cfAccountId = await client.resolveAccountId(cachedCfId);
+          const [items, subdomain, customDomains] = await Promise.all([
+            client.listWorkersDetail(cfAccountId),
+            client.getWorkersSubdomain(cfAccountId),
+            client.listWorkerDomains(cfAccountId).catch(() => []),
+          ]);
+          return {
+            account_id: acc.id,
+            alias: acc.alias,
+            cf_account_id: cfAccountId,
+            subdomain,
+            items,
+            custom_domains: customDomains,
+          };
+        } catch (e: unknown) {
+          return {
+            account_id: acc.id,
+            alias: acc.alias,
+            cf_account_id: /^cf:([a-f\d]{32})$/i.exec(acc.api_key || "")?.[1] || "",
+            subdomain: "",
+            items: [],
+            custom_domains: [],
+            error: e instanceof Error ? e.message : "读取 Workers 失败",
+          };
+        }
+      })
+    );
+    return c.json(successRes({ groups }));
+  }
+
+  const accountId = parseInt(rawAcct, 10);
+  if (!Number.isInteger(accountId) || accountId <= 0) {
+    return c.json(errorRes("请提供有效的 account_id", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    const [items, subdomain, customDomains] = await Promise.all([
+      client.listWorkersDetail(cfAccountId),
+      client.getWorkersSubdomain(cfAccountId),
+      client.listWorkerDomains(cfAccountId).catch(() => []),
+    ]);
+    return c.json(
+      successRes({
+        cf_account_id: cfAccountId,
+        subdomain,
+        items,
+        custom_domains: customDomains,
+        groups: [{ account_id: accountId, alias, cf_account_id: cfAccountId, subdomain, items, custom_domains: customDomains }],
+      })
+    );
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "读取 Workers 列表失败", "upstream_error"), 502);
+  }
+});
+
+/** GET /api/cf/workers/domains —— 列出全部或指定账号的 Workers Custom Domains（自定义域绑定） */
+app.get("/api/cf/workers/domains", async (c) => {
+  const dbManager = c.get("db");
+  const rawAcct = String(c.req.query("account_id") || "all").trim();
+  const allCf = await dbManager.getAccounts("cloudflare");
+  const targets = rawAcct === "all" ? allCf : allCf.filter((a) => String(a.id) === rawAcct);
+
+  const groups = await Promise.all(
+    targets.map(async (acc) => {
+      try {
+        const { client, cachedCfId } = await cfClientFor(dbManager, acc.id);
+        const cfAccountId = await client.resolveAccountId(cachedCfId);
+        const domains = await client.listWorkerDomains(cfAccountId);
+        return {
+          account_id: acc.id,
+          alias: acc.alias,
+          cf_account_id: cfAccountId,
+          items: domains.map((d) => ({ ...d, account_id: acc.id, account_alias: acc.alias, cf_account_id: cfAccountId })),
+        };
+      } catch (e: unknown) {
+        return {
+          account_id: acc.id,
+          alias: acc.alias,
+          cf_account_id: /^cf:([a-f\d]{32})$/i.exec(acc.api_key || "")?.[1] || "",
+          items: [],
+          error: e instanceof Error ? e.message : "读取自定义域绑定失败",
+        };
+      }
+    })
+  );
+  const items = groups.flatMap((g) => g.items);
+  return c.json(successRes({ items, groups }));
+});
+
+/** POST /api/cf/workers/domains —— 为 Worker 绑定自定义域名 */
+app.post("/api/cf/workers/domains", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const explicitCfId = String(body.cf_account_id ?? "").trim();
+  const zoneId = String(body.zone_id ?? "").trim();
+  const hostname = String(body.hostname ?? "").trim();
+  const service = String(body.service ?? body.script_name ?? "").trim();
+  const environment = String(body.environment ?? "production").trim() || "production";
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !hostname || !service) {
+    return c.json(errorRes("缺少 account_id、zone_id、hostname 或 service 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    const domain = await client.upsertWorkerDomain(cfAccountId, zoneId, hostname, service, environment);
+    await dbManager.writeLog("success", "operation", `Cloudflare [${alias}] 绑定 Worker 自定义域 ${domain.hostname} -> ${domain.service}`);
+    return c.json(successRes({ domain }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "绑定 Worker 自定义域失败", "upstream_error"), 400);
+  }
+});
+
+/** DELETE /api/cf/workers/domains —— 解绑 Worker 自定义域名 */
+app.delete("/api/cf/workers/domains", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const explicitCfId = String(c.req.query("cf_account_id") || "").trim();
+  const domainId = String(c.req.query("domain_id") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !domainId) {
+    return c.json(errorRes("缺少 account_id 或 domain_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    await client.deleteWorkerDomain(cfAccountId, domainId);
+    await dbManager.writeLog("info", "operation", `Cloudflare [${alias}] 解绑了 Worker 自定义域 #${domainId}`);
+    return c.json(successRes({ deleted: domainId }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "解绑 Worker 自定义域失败", "upstream_error"), 400);
+  }
+});
+
+/** GET /api/cf/workers/script —— 读取单个 Worker 源码 */
+app.get("/api/cf/workers/script", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const explicitCfId = String(c.req.query("cf_account_id") || "").trim();
+  const scriptName = String(c.req.query("script_name") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !scriptName) {
+    return c.json(errorRes("缺少 account_id 或 script_name 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    const code = await client.getWorkerScript(cfAccountId, scriptName);
+    return c.json(successRes({ cf_account_id: cfAccountId, script_name: scriptName, code }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "读取 Worker 脚本失败", "upstream_error"), 502);
+  }
+});
+
+/** PUT /api/cf/workers/script —— 在线保存并部署 Worker 脚本 */
+app.put("/api/cf/workers/script", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const explicitCfId = String(body.cf_account_id ?? "").trim();
+  const scriptName = String(body.script_name ?? "").trim();
+  const code = String(body.code ?? "");
+  const format = body.module_format === "esm" || body.module_format === "sw" ? body.module_format : "auto";
+  if (!Number.isInteger(accountId) || accountId <= 0 || !scriptName || !code.trim()) {
+    return c.json(errorRes("缺少 account_id、script_name 或脚本源码 code", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    const res = await client.deployWorkerScript(cfAccountId, scriptName, code, format);
+    await dbManager.writeLog("success", "operation", `Cloudflare [${alias}] 部署 Worker [${res.id}] (${res.format})`);
+    return c.json(successRes({ ...res, cf_account_id: cfAccountId }));
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "部署 Worker 失败";
+    await dbManager.writeLog("warning", "operation", `部署 Worker [${scriptName}] 失败：${msg}`);
+    return c.json(errorRes(msg, "upstream_error"), 400);
+  }
+});
+
+/** DELETE /api/cf/workers/script —— 删除单个 Worker 脚本 */
+app.delete("/api/cf/workers/script", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const explicitCfId = String(c.req.query("cf_account_id") || "").trim();
+  const scriptName = String(c.req.query("script_name") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !scriptName) {
+    return c.json(errorRes("缺少 account_id 或 script_name 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    await client.deleteWorkerScript(cfAccountId, scriptName);
+    await dbManager.writeLog("warning", "operation", `Cloudflare [${alias}] 删除了 Worker [${scriptName}]`);
+    return c.json(successRes({ deleted: scriptName }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "删除 Worker 失败", "upstream_error"), 400);
+  }
+});
+
+/** POST /api/cf/workers/deploy-github —— 从 GitHub 仓库一键拉取并部署 Worker（支持自定义域/路由/环境变量） */
+app.post("/api/cf/workers/deploy-github", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const explicitCfId = String(body.cf_account_id ?? "").trim();
+  const repoUrl = String(body.repo_url ?? "").trim();
+  const branch = String(body.branch ?? "main").trim() || "main";
+  const workerName = String(body.worker_name ?? "").trim();
+  const entryOverride = String(body.entry_override ?? "").trim();
+  const githubToken = String(body.github_token ?? "").trim();
+  const moduleFormat = body.module_format === "esm" || body.module_format === "sw" ? body.module_format : "auto";
+  const compatibilityDate = String(body.compatibility_date ?? "").trim();
+  const varsObj: Record<string, string> = {};
+  if (body.vars && typeof body.vars === "object" && !Array.isArray(body.vars)) {
+    for (const [k, v] of Object.entries(body.vars as Record<string, unknown>)) {
+      if (k.trim()) varsObj[k.trim()] = String(v ?? "");
+    }
+  }
+  const customDomainZoneId = String(body.custom_domain_zone_id ?? "").trim();
+  const customDomainHostname = String(body.custom_domain_hostname ?? "").trim();
+  const routeZoneId = String(body.route_zone_id ?? "").trim();
+  const routePattern = String(body.route_pattern ?? "").trim();
+
+  if (!Number.isInteger(accountId) || accountId <= 0 || !repoUrl) {
+    return c.json(errorRes("缺少 account_id 或 repo_url 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias, cachedCfId } = await cfClientFor(dbManager, accountId);
+    const cfAccountId = await client.resolveAccountId(explicitCfId || cachedCfId);
+    const result = await deployWorkerFromGithub({
+      client,
+      cfAccountId,
+      repoUrl,
+      branch,
+      workerName,
+      githubToken,
+      entryOverride,
+      moduleFormat,
+      compatibilityDate,
+      vars: Object.keys(varsObj).length > 0 ? varsObj : undefined,
+      customDomain: customDomainZoneId && customDomainHostname
+        ? { zoneId: customDomainZoneId, hostname: customDomainHostname }
+        : null,
+      route: routeZoneId && routePattern
+        ? { zoneId: routeZoneId, pattern: routePattern }
+        : null,
+    });
+    await dbManager.writeLog(
+      "success",
+      "operation",
+      `Cloudflare [${alias}] 从 GitHub (${repoUrl}@${branch}) 部署 Worker [${result.id}]，入口 ${result.entry}` +
+        (result.bound_domain ? `，已绑域名 ${result.bound_domain}` : "")
+    );
+    return c.json(successRes({ ...result, cf_account_id: cfAccountId }));
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "GitHub 部署 Worker 失败";
+    await dbManager.writeLog("warning", "operation", `GitHub 部署 Worker 失败 (${repoUrl})：${msg}`);
+    return c.json(errorRes(msg, "upstream_error"), 400);
+  }
+});
+
+/** GET /api/cf/routes —— 列出指定 Zone 的 Workers Routes */
+app.get("/api/cf/routes", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const zoneId = String(c.req.query("zone_id") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId) {
+    return c.json(errorRes("缺少 account_id 或 zone_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client } = await cfClientFor(dbManager, accountId);
+    const items = await client.listWorkerRoutes(zoneId);
+    return c.json(successRes({ items }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "读取 Workers 路由失败", "upstream_error"), 502);
+  }
+});
+
+/** POST /api/cf/routes —— 绑定 Zone Worker Route */
+app.post("/api/cf/routes", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const zoneId = String(body.zone_id ?? "").trim();
+  const pattern = String(body.pattern ?? "").trim();
+  const scriptName = String(body.script_name ?? "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !pattern || !scriptName) {
+    return c.json(errorRes("缺少 account_id、zone_id、pattern 或 script_name", "bad_request"), 400);
+  }
+  try {
+    const { client, alias } = await cfClientFor(dbManager, accountId);
+    const route = await client.createWorkerRoute(zoneId, pattern, scriptName);
+    await dbManager.writeLog("success", "operation", `Cloudflare [${alias}] 绑定路由 ${pattern} -> ${scriptName}`);
+    return c.json(successRes({ route }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "绑定 Workers 路由失败", "upstream_error"), 400);
+  }
+});
+
+/** DELETE /api/cf/routes —— 解绑 Zone Worker Route */
+app.delete("/api/cf/routes", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const zoneId = String(c.req.query("zone_id") || "").trim();
+  const routeId = String(c.req.query("route_id") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !routeId) {
+    return c.json(errorRes("缺少 account_id、zone_id 或 route_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias } = await cfClientFor(dbManager, accountId);
+    await client.deleteWorkerRoute(zoneId, routeId);
+    await dbManager.writeLog("info", "operation", `Cloudflare [${alias}] 解绑了路由 #${routeId}`);
+    return c.json(successRes({ deleted: routeId }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "解绑 Workers 路由失败", "upstream_error"), 400);
+  }
+});
+
+// ──────────────────── Zone 301 / 302 重定向规则 ────────────────────
+
+function buildRedirectExpression(sourceHost: string, sourcePath: string): string {
+  const host = sourceHost.trim().toLowerCase().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/"/g, "");
+  const path = sourcePath.trim().replace(/"/g, "");
+  if (!host) throw new Error("源主机名不能为空");
+  const hostCond = `(http.host eq "${host}")`;
+  if (!path || path === "/" || path === "/*") return hostCond;
+  if (path.endsWith("*")) {
+    const prefix = path.slice(0, -1);
+    return `(${hostCond} and starts_with(http.request.uri.path, "${prefix}"))`;
+  }
+  return `(${hostCond} and http.request.uri.path eq "${path}")`;
+}
+
+/** GET /api/cf/redirects —— 读取指定 Zone 的 301/302 重定向规则 */
+app.get("/api/cf/redirects", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const zoneId = String(c.req.query("zone_id") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId) {
+    return c.json(errorRes("缺少 account_id 或 zone_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client } = await cfClientFor(dbManager, accountId);
+    const items = await client.listRedirectRules(zoneId);
+    return c.json(successRes({ items }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "读取重定向规则失败", "upstream_error"), 502);
+  }
+});
+
+/** POST /api/cf/redirects —— 新增一条 301/302 重定向规则 */
+app.post("/api/cf/redirects", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const zoneId = String(body.zone_id ?? "").trim();
+  const sourceHost = String(body.source_host ?? "").trim();
+  const sourcePath = String(body.source_path ?? "").trim();
+  const rawExpr = String(body.expression ?? "").trim();
+  const targetUrl = String(body.target_url ?? "").trim();
+  const statusCode = Number(body.status_code) === 302 ? 302 : 301;
+  const preserveQuery = body.preserve_query_string !== false;
+  const description = String(body.description ?? "").trim();
+
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !targetUrl) {
+    return c.json(errorRes("缺少 account_id、zone_id 或目标跳转 URL", "bad_request"), 400);
+  }
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    return c.json(errorRes("目标 URL 必须以 http:// 或 https:// 开头", "bad_request"), 400);
+  }
+  try {
+    const expression = rawExpr || buildRedirectExpression(sourceHost, sourcePath);
+    const { client, alias } = await cfClientFor(dbManager, accountId);
+    const existing = await client.listRedirectRules(zoneId);
+    const next = [
+      ...existing,
+      {
+        description: description || `${sourceHost || "Rule"}${sourcePath ? sourcePath : ""} -> ${targetUrl} (${statusCode})`,
+        expression,
+        enabled: true,
+        status_code: statusCode,
+        target_url: targetUrl,
+        is_dynamic: false,
+        preserve_query_string: preserveQuery,
+      },
+    ];
+    await client.saveRedirectRules(zoneId, next);
+    const items = await client.listRedirectRules(zoneId);
+    await dbManager.writeLog("success", "operation", `Cloudflare [${alias}] 新增 ${statusCode} 重定向：${sourceHost || expression} -> ${targetUrl}`);
+    return c.json(successRes({ items }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "创建重定向规则失败", "upstream_error"), 400);
+  }
+});
+
+/** PATCH /api/cf/redirects —— 切换单条重定向规则启停状态 */
+app.patch("/api/cf/redirects", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const accountId = parseInt(String(body.account_id ?? ""), 10);
+  const zoneId = String(body.zone_id ?? "").trim();
+  const ruleId = String(body.rule_id ?? "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !ruleId) {
+    return c.json(errorRes("缺少 account_id、zone_id 或 rule_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client } = await cfClientFor(dbManager, accountId);
+    const existing = await client.listRedirectRules(zoneId);
+    const next = existing.map((r) => (r.id === ruleId ? { ...r, enabled: Boolean(body.enabled) } : r));
+    await client.saveRedirectRules(zoneId, next);
+    const items = await client.listRedirectRules(zoneId);
+    return c.json(successRes({ items }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "更新重定向规则失败", "upstream_error"), 400);
+  }
+});
+
+/** DELETE /api/cf/redirects —— 删除单条重定向规则 */
+app.delete("/api/cf/redirects", async (c) => {
+  const dbManager = c.get("db");
+  const accountId = parseInt(String(c.req.query("account_id") || ""), 10);
+  const zoneId = String(c.req.query("zone_id") || "").trim();
+  const ruleId = String(c.req.query("rule_id") || "").trim();
+  if (!Number.isInteger(accountId) || accountId <= 0 || !zoneId || !ruleId) {
+    return c.json(errorRes("缺少 account_id、zone_id 或 rule_id 参数", "bad_request"), 400);
+  }
+  try {
+    const { client, alias } = await cfClientFor(dbManager, accountId);
+    const existing = await client.listRedirectRules(zoneId);
+    const next = existing.filter((r) => r.id !== ruleId);
+    await client.saveRedirectRules(zoneId, next);
+    const items = await client.listRedirectRules(zoneId);
+    await dbManager.writeLog("info", "operation", `Cloudflare [${alias}] 删除了重定向规则 #${ruleId}`);
+    return c.json(successRes({ items, deleted: ruleId }));
+  } catch (e: unknown) {
+    return c.json(errorRes(e instanceof Error ? e.message : "删除重定向规则失败", "upstream_error"), 400);
+  }
+});
+
+/**
+ * POST /api/cf/dns/upsert-a —— 换 IP 联动 A/AAAA 记录接口（存在则更新，不存在则创建）
+ * 支持传 account_id，也允许省略 account_id（自动在已绑定 CF 账号中按 zone 域名匹配）。
+ */
+app.post("/api/cf/dns/upsert-a", async (c) => {
+  const dbManager = c.get("db");
+  const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+  const zone = String(body.zone ?? body.zone_id ?? body.domain ?? "").trim();
+  const recordName = String(body.record_name ?? body.name ?? "@").trim() || "@";
+  const ip = String(body.ip ?? body.content ?? "").trim();
+  const recordType = String(body.type ?? "A").toUpperCase() === "AAAA" ? "AAAA" : "A";
+  const proxied = Boolean(body.proxied);
+  const ttl = Number(body.ttl) > 0 ? Number(body.ttl) : 300;
+  const rawAcctId = body.account_id !== undefined && body.account_id !== "" ? parseInt(String(body.account_id), 10) : null;
+
+  if (!zone || !ip) {
+    return c.json(errorRes("缺少目标 zone（域名或 Zone ID）或 ip 参数", "bad_request"), 400);
+  }
+
+  try {
+    let targetAccountId = rawAcctId;
+    if (!targetAccountId) {
+      // 未显式传 account_id 时，先查本地 domains_cache 中的 Cloudflare zones 定位所属账号
+      const cleanZone = zone.toLowerCase().replace(/\.+$/, "");
+      const cachedZones = await dbManager.getDomains("", "", undefined, "cloudflare");
+      const hit = cachedZones.find(
+        (z) => z.full_domain.toLowerCase() === cleanZone || String(z.remote_id || "").toLowerCase() === cleanZone
+      );
+      if (hit) {
+        targetAccountId = hit.account_id;
+      } else {
+        const cfAccts = await dbManager.getAccounts("cloudflare");
+        for (const acc of cfAccts) {
+          try {
+            const { client } = await cfClientFor(dbManager, acc.id);
+            const zones = await client.listZones();
+            if (zones.some((z) => z.name.toLowerCase() === cleanZone || z.id.toLowerCase() === cleanZone)) {
+              targetAccountId = acc.id;
+              break;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    if (!targetAccountId || !Number.isInteger(targetAccountId)) {
+      return c.json(errorRes(`未找到托管 [${zone}] 的 Cloudflare 账号，请传入 account_id 或先同步 Zones`, "not_found"), 404);
+    }
+
+    const { client, alias } = await cfClientFor(dbManager, targetAccountId);
+    const result = await client.upsertARecord({
+      zoneOrId: zone,
+      recordName,
+      ip,
+      proxied,
+      ttl,
+      recordType,
+    });
+    await dbManager.writeLog(
+      "success",
+      "operation",
+      `CF 联动记录 [${alias}] ${result.action === "updated" ? "更新" : "创建"} ${result.name} (${result.type}) -> ${result.ip}`
+    );
+    return c.json(successRes(result));
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : "联动更新 A/AAAA 记录失败";
+    await dbManager.writeLog("warning", "operation", `CF 联动记录失败 [${zone} / ${recordName}]：${msg}`);
+    return c.json(errorRes(msg, "upstream_error"), 400);
+  }
+});
 
 // ─────────────────────────── 3. 概览聚合统计 ───────────────────────────
 
@@ -4522,6 +5700,11 @@ async function collectAll(
  */
 app.get("/api/overview", async (c) => {
   const dbManager = c.get("db");
+  const force = c.req.query("force") === "1";
+  const hit = !force ? overviewMemo.get(c.env.DB) : undefined;
+  if (hit && Date.now() - hit.at < OVERVIEW_MEMO_MS) {
+    return c.json(hit.data);
+  }
   try {
     const [accounts, domains] = await Promise.all([
       dbManager.getAccounts(),
@@ -4596,10 +5779,10 @@ app.get("/api/overview", async (c) => {
       console.error("读取配额缓存失败:", e);
     }
 
-    // 助力：读 KV 快照
+    // 助力：读 D1 快照（空时自动回迁旧 KV，零 KV 写入）
     let assist: Record<string, unknown> | null = null;
     try {
-      const raw = await c.env.ASSIST_KV?.get(ASSIST_SNAPSHOT_KEY);
+      const raw = await readAssistBlob(dbManager, c.env.ASSIST_KV, ASSIST_SNAPSHOT_KEY);
       if (raw) {
         const snap = JSON.parse(raw) as { accounts?: Array<Record<string, unknown>>; updated_at?: string };
         const accs = snap.accounts || [];
@@ -4632,7 +5815,7 @@ app.get("/api/overview", async (c) => {
       console.error("读取助力快照失败:", e);
     }
 
-    return c.json(successRes({
+    const payload = successRes({
       domains: {
         total: domains.length,
         active,
@@ -4654,7 +5837,9 @@ app.get("/api/overview", async (c) => {
         accounts: quotaAccounts,
       },
       assist,
-    }));
+    });
+    overviewMemo.set(c.env.DB, { at: Date.now(), data: payload });
+    return c.json(payload);
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : "聚合统计失败";
     return c.json(errorRes(message), 500);
@@ -4670,6 +5855,22 @@ app.get("/api/overview", async (c) => {
  */
 export default {
   async fetch(request: Request, env: Bindings, ctx: ExecutionContext): Promise<Response> {
+    setBlockedCfEmails(env.BLOCKED_CF_EMAILS);
+    const url = new URL(request.url);
+    if (url.pathname === "/internal/cron" && request.method === "POST") {
+      const expected = String(env.CRON_TOKEN || "");
+      const presented = request.headers.get("X-Cron-Token") || "";
+      if (!expected || !presented || expected !== presented) {
+        return withSecurityHeaders(new Response("Unauthorized\n", { status: 401 }));
+      }
+      const dbManager = new DatabaseManager(env.DB, env.AES_KEY);
+      const webhookType = (env.WEBHOOK_TYPE || "custom") as WebhookType;
+      ctx.waitUntil(runDailySyncAndRenewal(dbManager, env.WEBHOOK_URL, webhookType));
+      return withSecurityHeaders(Response.json(
+        { accepted: true, task: "dnshe-daily-sync-and-renewal" },
+        { status: 202, headers: { "cache-control": "no-store" } },
+      ));
+    }
     const res = await app.fetch(request, env, ctx);
     return withSecurityHeaders(res);
   },
