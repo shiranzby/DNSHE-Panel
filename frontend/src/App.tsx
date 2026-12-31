@@ -7372,7 +7372,7 @@ export default function App() {
     { key: "domains", label: "域名列表", icon: <Globe className="w-5 h-5" />, badge: domains.length },
     { key: "cloudflare", label: "Cloudflare", icon: <Cloud className="w-5 h-5" />, badge: cfZones.length },
     { key: "assist", label: "域名助力", icon: <Gift className="w-5 h-5" />, badge: overview?.assist?.assist_remaining },
-    { key: "accounts", label: "账号管理", icon: <Key className="w-5 h-5" />, badge: dnsheAccounts.length },
+    { key: "accounts", label: "账号管理", icon: <Key className="w-5 h-5" />, badge: accounts.length },
     { key: "apikeys", label: "API 密钥", icon: <Lock className="w-5 h-5" /> },
     { key: "register", label: "注册 / 查重", icon: <Plus className="w-5 h-5" /> },
     { key: "quota", label: "账户配额", icon: <Database className="w-5 h-5" /> },

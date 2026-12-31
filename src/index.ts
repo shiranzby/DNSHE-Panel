@@ -4899,16 +4899,60 @@ app.get("/api/cf/quota", async (c) => {
   const batchMode = c.req.query("batch") === "1" || requestedIds.length > 0;
   const batchSize = Math.min(Math.max(parseInt(String(c.req.query("batch_size") || "4"), 10) || 4, 1), 6);
 
+  const isUncollectedPlaceholder = (account?: CfUsagePayload["accounts"][number]): boolean =>
+    Boolean(
+      account &&
+      !account.error &&
+      !account.cf_account_name &&
+      account.traffic.workers === null &&
+      account.traffic.d1 === null &&
+      account.traffic.kv === null &&
+      account.traffic.r2_ops === null &&
+      account.traffic.r2_storage === null &&
+      Object.keys(account.traffic.issues ?? {}).length === 0 &&
+      Object.keys(account.inventory_issues ?? {}).length === 0
+    );
+
+  const buildPlaceholderAccount = (account: { id: number; alias: string; api_key?: string }): CfUsagePayload["accounts"][number] => ({
+    account_id: account.id,
+    alias: account.alias,
+    cf_account_id: /^cf:([a-f\d]{32})$/i.exec(account.api_key ?? "")?.[1],
+    cf_account_name: "",
+    counts: { zones: 0, d1_databases: 0, kv_namespaces: 0, r2_buckets: 0, worker_scripts: 0, worker_crons: 0, pages_projects: 0, tunnels: 0 },
+    storage: { d1_bytes: 0, d1_detail: [] },
+    traffic: { workers: null, d1: null, kv: null, r2_ops: null, r2_storage: null },
+    d1_names: [],
+    kv_names: [],
+    r2_names: [],
+    pages_names: [],
+  });
+
   const findBudgetTruncatedIds = (payload: CfUsagePayload): number[] =>
     payload.accounts
       .filter(
         (account) =>
+          isUncollectedPlaceholder(account) ||
           account.error?.includes(CF_READ_BUDGET_EXHAUSTED) ||
           [...Object.values(account.traffic.issues ?? {}), ...Object.values(account.inventory_issues ?? {})].some(
             (issue) => issue?.message.includes(CF_READ_BUDGET_EXHAUSTED)
           )
       )
       .map((a) => a.account_id);
+
+  const alignPayloadWithCurrentAccounts = async (payload: CfUsagePayload): Promise<CfUsagePayload> => {
+    const currentCf = await dbManager.getAccounts("cloudflare").catch(() => null);
+    if (!currentCf) return payload;
+    const byId = new Map(payload.accounts.map((a) => [a.account_id, a]));
+    const aligned = currentCf.map((acc) => {
+      const existing = byId.get(acc.id);
+      if (!existing) return buildPlaceholderAccount(acc);
+      const cfId = existing.cf_account_id || /^cf:([a-f\d]{32})$/i.exec(acc.api_key ?? "")?.[1];
+      return existing.alias === acc.alias && existing.cf_account_id === cfId
+        ? existing
+        : { ...existing, alias: acc.alias, ...(cfId ? { cf_account_id: cfId } : {}) };
+    });
+    return { ...payload, accounts: aligned };
+  };
 
   const refresh = () => refreshCfUsageOnce(c.env.DB, async () => {
     const fresh = retainCfUsageOnFailure(
@@ -4922,27 +4966,30 @@ app.get("/api/cf/quota", async (c) => {
   try {
     if (cached && !force && !batchMode) {
       const age = Math.max(0, Date.now() - cached.at);
-      const pendingIds = findBudgetTruncatedIds(cached.payload);
+      const alignedPayload = await alignPayloadWithCurrentAccounts(cached.payload);
+      const pendingIds = findBudgetTruncatedIds(alignedPayload);
       if (age < FRESH_MS) {
-        return c.json({ success: true, ...cached.payload, cached: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
+        return c.json({ success: true, ...alignedPayload, cached: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
       }
       // 超过 3 个 CF 账号时，不要在单次后台 waitUntil 里全量强跑（必然撞 40 次预算并把后几号标成“查询不可用”），
       // 改由前端按 batch=1&batch_size=3 并发分散刷新；≤3 个账号保持后台自动刷新兼容既有行为。
-      if (cached.payload.accounts.length > 3) {
-        const allIds = cached.payload.accounts.map((a) => a.account_id);
+      if (alignedPayload.accounts.length > 3) {
+        const allIds = alignedPayload.accounts.map((a) => a.account_id);
+        const pendingSet = new Set(pendingIds);
+        const orderedIds = [...pendingIds, ...allIds.filter((id) => !pendingSet.has(id))];
         return c.json({
           success: true,
-          ...cached.payload,
+          ...alignedPayload,
           cached: true,
           stale: true,
           stale_refresh_needed: true,
           age_ms: age,
-          pending_account_ids: pendingIds.length > 0 ? pendingIds : allIds,
+          pending_account_ids: orderedIds,
           done: false,
         });
       }
       c.executionCtx.waitUntil(refresh().catch(() => {}));
-      return c.json({ success: true, ...cached.payload, cached: true, stale: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
+      return c.json({ success: true, ...alignedPayload, cached: true, stale: true, age_ms: age, pending_account_ids: pendingIds, done: pendingIds.length === 0 });
     }
 
     if (batchMode) {
@@ -4973,18 +5020,19 @@ app.get("/api/cf/quota", async (c) => {
       const basePayload = latestCached?.payload ?? cached?.payload;
       const mergedAccounts = selectedRetained.accounts.map((acc) => {
         if (selectedSet.has(acc.account_id)) return acc;
+        const baseEntry = basePayload?.accounts.find((x) => x.account_id === acc.account_id);
         const rawEntry = allPerAcc.get(`${ACC_CACHE_PREFIX}${acc.account_id}`);
         if (rawEntry) {
           try {
             const parsed = JSON.parse(rawEntry) as { at?: number; account?: CfUsagePayload["accounts"][number] };
-            if (parsed?.account && (!latestCached || (parsed.at ?? 0) >= latestCached.at)) {
+            if (parsed?.account && (!baseEntry || isUncollectedPlaceholder(baseEntry) || !latestCached || (parsed.at ?? 0) >= latestCached.at)) {
               return parsed.account;
             }
           } catch {
             // ignore
           }
         }
-        return basePayload?.accounts.find((x) => x.account_id === acc.account_id) || acc;
+        return baseEntry || acc;
       });
       const merged: CfUsagePayload = {
         ...selectedRetained,

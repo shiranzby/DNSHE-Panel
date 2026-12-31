@@ -385,4 +385,34 @@ await test('五账号两批刷新均不超过40次，上一批预算失败账号
     assert.ok(!JSON.stringify(second).includes('budget-contract-token-only'));
   } finally { sqlite.close(); }
 });
-console.log(`\n${passed}/22 通过；含真实workerd运行时，外部读取均拦截为本地合成响应，无真实网络、登录或业务写入。`);
+await test('已有快照后新增/解绑CF账号：缓存响应自动对齐全量列表并将新增未采集账号放入pending_account_ids', async () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(readFileSync(path.join(repo, 'schema.sql'), 'utf8'));
+  const DB = createD1FromSqlite(sqlite);
+  await new DatabaseManager(DB).ensureTables();
+  for (let id = 1; id <= 2; id++) sqlite.prepare('INSERT INTO accounts (id,alias,api_key,api_secret,provider) VALUES (?,?,?,?,?)').run(id, `Synthetic ${id}`, `cf:${String(id).repeat(32)}`, `plain:${btoa('sync-token-only')}`, 'cloudflare');
+  globalThis.fetch = async (url, init) => normalFetch(url, init);
+  const env = { DB, ADMIN_TOKEN: 'offline-sync-only' };
+  const ctx = { waitUntil() {}, passThroughOnException() {} };
+  const req = qs => worker.fetch(new Request(`https://offline.invalid/api/cf/quota${qs}`, { headers: { Authorization: 'Bearer offline-sync-only' } }), env, ctx).then(r => r.json());
+  try {
+    const cold = await req('');
+    assert.equal(cold.accounts.length, 2);
+    assert.deepEqual(cold.pending_account_ids, []);
+    // 新增第 3、4 个账号，删除第 2 个账号
+    sqlite.prepare('DELETE FROM accounts WHERE id = 2').run();
+    for (let id = 3; id <= 4; id++) sqlite.prepare('INSERT INTO accounts (id,alias,api_key,api_secret,provider) VALUES (?,?,?,?,?)').run(id, `Synthetic ${id}`, `cf:${String(id).repeat(32)}`, `plain:${btoa('sync-token-only')}`, 'cloudflare');
+    const aligned = await req('');
+    assert.deepEqual(aligned.accounts.map(a => a.account_id), [1, 3, 4]);
+    assert.deepEqual(aligned.pending_account_ids, [3, 4]);
+    assert.equal(aligned.done, false);
+    // 分批只补采账号 3 后，再次命中新鲜缓存仍应提示账号 4 待补采
+    const batch3 = await req('?force=1&batch=1&batch_size=1&account_ids=3');
+    assert.equal(batch3.success, true);
+    const after3 = await req('');
+    assert.deepEqual(after3.accounts.map(a => a.account_id), [1, 3, 4]);
+    assert.deepEqual(after3.pending_account_ids, [4]);
+    assert.equal(after3.done, false);
+  } finally { sqlite.close(); }
+});
+console.log(`\n${passed}/23 通过；含真实workerd运行时，外部读取均拦截为本地合成响应，无真实网络、登录或业务写入。`);
